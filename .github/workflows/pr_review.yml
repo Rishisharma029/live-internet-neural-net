@@ -1,0 +1,82 @@
+name: Code Review (PR Checks)
+
+on:
+  pull_request:
+    branches: [ main ]
+    types: [opened, synchronize, reopened]
+
+jobs:
+  lint-and-review:
+    name: Lint & Static Analysis
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install review dependencies
+        run: |
+          pip install flake8 flake8-bugbear pylint
+
+      - name: Run flake8 (style + bug checks)
+        run: |
+          flake8 . \
+            --max-line-length=120 \
+            --extend-ignore=E203,W503 \
+            --exclude=.git,__pycache__,*.pyc \
+            --statistics \
+            --count
+
+      - name: Check imports are healthy
+        run: |
+          python -c "
+          import ast, os, sys
+          errors = []
+          for root, dirs, files in os.walk('.'):
+              dirs[:] = [d for d in dirs if d not in ['.git', '__pycache__', 'node_modules']]
+              for f in files:
+                  if f.endswith('.py'):
+                      path = os.path.join(root, f)
+                      try:
+                          with open(path, 'r', encoding='utf-8', errors='ignore') as fh:
+                              ast.parse(fh.read())
+                      except SyntaxError as e:
+                          errors.append(f'{path}: {e}')
+          if errors:
+              print('Syntax errors found:')
+              for e in errors: print(e)
+              sys.exit(1)
+          else:
+              print('All Python files parse cleanly.')
+          "
+
+      - name: Check no secrets or large files committed
+        run: |
+          # Fail if .pt, .db, or .env files are present in the PR
+          if find . -name "*.pt" -o -name "*.db" -o -name ".env" | grep -v ".git" | grep .; then
+            echo "ERROR: checkpoint (.pt), database (.db), or .env files must not be committed!"
+            exit 1
+          fi
+          echo "No forbidden files found."
+
+  issue-linked:
+    name: Verify Issue Linked
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check PR body references an issue
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if echo "$PR_BODY" | grep -qiE '(closes|fixes|resolves|refs?) #[0-9]+'; then
+            echo "Issue reference found. Good to go!"
+          else
+            echo "ERROR: This PR does not reference an issue."
+            echo "Please add 'Closes #<issue-number>' to your PR description."
+            echo "PRs without a linked issue will not be reviewed."
+            exit 1
+          fi
