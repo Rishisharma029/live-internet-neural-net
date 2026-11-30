@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WebNet v2 — Live Self-Training Neural Network</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/style_v2.css?v=11">
+</head>
+<body>
+<div class="shell">
+
+  <!-- ════════════ TOP BAR ════════════ -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <svg class="brand-mark" width="20" height="20" viewBox="0 0 20 20" fill="none">
+          <circle cx="4" cy="6" r="2.2" stroke="currentColor" stroke-width="1.5"/>
+          <circle cx="4" cy="14" r="2.2" stroke="currentColor" stroke-width="1.5"/>
+          <circle cx="10" cy="10" r="2.2" stroke="currentColor" stroke-width="1.5"/>
+          <circle cx="16" cy="6" r="2.2" stroke="currentColor" stroke-width="1.5"/>
+          <circle cx="16" cy="14" r="2.2" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M6 6.8L8.1 9M6 13.2L8.1 11M11.9 9L14 6.8M11.9 11L14 13.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+        </svg>
+        <span class="brand-name">WebNet <span class="brand-v2">v2</span></span>
+      </div>
+      <div class="segmented" id="workspaceTab" title="Switch between live neural training observatory and 4 real AI utilities">
+        <button class="seg active" data-ws="observatory">Observatory</button>
+        <button class="seg" data-ws="tools">Applied Tools</button>
+      </div>
+      <div class="arch-pill" id="archPill">96d · 4h · 10L · ctx768</div>
+      <div class="status-pill" id="statusPill">
+        <span class="dot" id="statusDot"></span>
+        <span id="statusText">Connecting</span>
+      </div>
+      <div class="phase-rail">
+        <span class="ph" data-ph="forward">Forward</span>
+        <span class="ph-sep">/</span>
+        <span class="ph" data-ph="loss">Loss</span>
+        <span class="ph-sep">/</span>
+        <span class="ph" data-ph="backward">Backward</span>
+        <span class="ph-sep">/</span>
+        <span class="ph" data-ph="update">Update</span>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <div class="segmented" id="speedGroup">
+        <button class="seg" data-speed="step">Step</button>
+        <button class="seg" data-speed="slow">Slow</button>
+        <button class="seg active" data-speed="live">Live</button>
+        <button class="seg" data-speed="turbo">Max</button>
+      </div>
+      <label class="lr-wrap" title="Cosine LR multiplier">
+        <span class="lr-lbl">LR</span>
+        <span class="lr-val" id="lrVal">2.5e-3</span>
+        <select id="lrScaleSel" class="lr-scale-sel" title="LR schedule scale">
+          <option value="0.25">0.25×</option>
+          <option value="0.5">0.5×</option>
+          <option value="1" selected>1×</option>
+          <option value="1.5">1.5×</option>
+          <option value="2">2×</option>
+        </select>
+      </label>
+      <button class="btn btn-ghost btn-sm" id="saveCkptBtn" title="Save checkpoint now">Save</button>
+      <button class="btn btn-icon" id="stepBtn" title="Single training step">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+      </button>
+      <button class="btn btn-primary" id="toggleBtn">
+        <svg id="runIcon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+        <span id="toggleLbl">Pause</span>
+      </button>
+      <button class="btn btn-ghost" id="resetBtn">Reset</button>
+    </div>
+  </header>
+
+  <!-- ════════════ WORKBENCH ════════════ -->
+  <main class="workbench" id="observatoryView">
+
+    <!-- FULL-WINDOW HERO: STATS + LIVE NEURAL NETWORK -->
+    <section class="hero-stage">
+      <!-- Stats row -->
+      <div class="stats-row">
+        <div class="stat-card">
+          <div class="stat-label">Train loss</div>
+          <div class="stat-val" id="sLoss">4.585</div>
+          <div class="stat-sub" id="sLossSub">baseline 4.585</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Val loss <span class="badge-mini">EMA</span></div>
+          <div class="stat-val" id="sValLoss">--</div>
+          <div class="stat-sub" id="sValSub">held-out set</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Perplexity</div>
+          <div class="stat-val" id="sPpl">98.0</div>
+          <div class="stat-sub" id="sPplSub">98-token vocab</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Accuracy</div>
+          <div class="stat-val" id="sAcc">0%</div>
+          <div class="stat-sub" id="sAccSub">next-char batch</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Grad norm ‖∇‖</div>
+          <div class="stat-val" id="sGrad">--</div>
+          <div class="stat-sub" id="sGradSub">clip 1.0 · z-loss</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Steps</div>
+          <div class="stat-val" id="sStep">0</div>
+          <div class="stat-sub" id="sStepSub">0 tokens</div>
+        </div>
+      </div>
+
+      <!-- LR progress bar -->
+      <div class="lr-curve-row">
+        <span class="mono-sm">LR schedule</span>
+        <div class="lr-bar"><div id="lrFill" class="lr-fill"></div></div>
+        <span class="mono-sm" id="lrScheduleVal">cosine warm-up</span>
+        <span class="mono-sm" id="ckptMeta">ckpt: unsaved</span>
+      </div>
+
+      <!-- Full-width network canvas panel -->
+      <div class="panel canvas-panel" id="netPanel">
+        <div class="panel-head">
+          <div class="head-l">
+            <span class="panel-title">Live neural network</span>
+            <span class="mono-sm" id="paramsMeta">1,117,344 params · 21 neural layers</span>
+          </div>
+          <div class="head-r">
+            <div class="segmented" id="visTab">
+              <button class="seg active" data-vis="graph">Network</button>
+              <button class="seg" data-vis="attention">Attention</button>
+              <button class="seg" data-vis="lens">Logit Lens</button>
+              <button class="seg" data-vis="layers">Weights</button>
+              <button class="seg" data-vis="embed">Embeddings</button>
+            </div>
+            <div class="segmented hidden" id="attnTab">
+              <button class="seg active" data-blk="block1">B1</button>
+              <button class="seg" data-blk="block2">B2</button>
+              <button class="seg" data-blk="block3">B3</button>
+              <button class="seg" data-blk="block4">B4</button>
+              <button class="seg" data-blk="block5">B5</button>
+              <button class="seg" data-blk="block6">B6</button>
+              <button class="seg" data-blk="block7">B7</button>
+              <button class="seg" data-blk="block8">B8</button>
+              <button class="seg" data-blk="block9">B9</button>
+              <button class="seg" data-blk="block10">B10</button>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="expandNetBtn" title="Expand network view to full screen">Expand</button>
+          </div>
+        </div>
+        <div class="legend" id="netLegend">
+          <span class="leg-item"><i class="sw pos"></i>Positive act / +W</span>
+          <span class="leg-item"><i class="sw neg"></i>Negative act / -W</span>
+          <span class="leg-item"><i class="sw fwd"></i>Forward signal (a·W)</span>
+          <span class="leg-item"><i class="sw bwd"></i>Backprop gradient (∂L/∂a)</span>
+          <span class="mono-sm" style="margin-left:auto" id="phaseMsMeta">Hover or click any neuron to trace circuit · Scroll down for corpus, benchmarks &amp; predictions</span>
+        </div>
+        <div class="canvas-wrap" id="netWrap">
+          <canvas id="netCanvas"></canvas>
+          <div class="tip hidden" id="netTip"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- LOWER 3-COLUMN DECK (APPEARS ON SCROLL) -->
+    <section class="lower-deck">
+      <!-- LEFT: INTERNET STREAM -->
+      <aside class="rail rail-left">
+        <div class="rail-head">
+          <span class="rail-title">Internet stream</span>
+          <span class="mono-sm" id="crawlMeta">0 pages · 0 chars</span>
+        </div>
+
+        <form class="crawl-form" id="crawlForm">
+          <input id="crawlInput" class="inp" placeholder="URL or topic to learn" autocomplete="off">
+          <button type="submit" class="btn btn-sm">Fetch</button>
+        </form>
+
+        <div class="crawl-opts">
+          <label class="toggle-row">
+            <input type="checkbox" id="autoCrawlChk" checked>
+            <span>Auto-crawl</span>
+          </label>
+          <button class="btn btn-ghost btn-sm" id="fetchNowBtn">Fetch now</button>
+        </div>
+
+        <div class="status-line" id="crawlerStatusLine">Starting curated crawl engine…</div>
+
+        <div class="hygiene-row" id="hygieneMeta">
+          <span class="mono-sm">Corpus: 0 active</span>
+          <span class="mono-sm">Filtered: 0 qual · 0 dup</span>
+        </div>
+
+        <div class="source-dist" id="sourceDist" title="Click a source to toggle it in the crawl schedule"></div>
+
+        <div class="sub-card">
+          <div class="sub-head">
+            <span class="sub-label">Active training text</span>
+            <span class="source-badge" id="activeDocSource">--</span>
+          </div>
+          <a class="doc-title-link" id="activeDocLink" href="#" target="_blank">Waiting for first document…</a>
+          <div class="ctx-box">
+            <span id="ctxBefore" class="ctx-before"></span><span id="ctxTarget" class="ctx-target"></span>
+          </div>
+          <div class="quality-bar-wrap">
+            <span class="mono-sm">Quality</span>
+            <div class="quality-bar"><div id="qualityFill" class="quality-fill"></div></div>
+            <span class="mono-sm" id="qualityPct">--</span>
+          </div>
+          <div class="q-chips" id="qualityDetailMeta"></div>
+        </div>
+
+        <div class="section-sep">
+          <span>Ingested pages</span>
+          <span class="mono-sm" id="totalCharsSm">0 chars</span>
+        </div>
+        <div class="doc-list" id="docList"></div>
+
+        <div class="section-sep">
+          <span>Live crawl log</span>
+          <span class="mono-sm" id="eventsCountSm">latest</span>
+        </div>
+        <div class="event-list" id="eventList"></div>
+      </aside>
+
+      <!-- CENTER: CHARTS & BENCHMARKS -->
+      <div class="charts-col">
+        <div class="panel chart-panel">
+          <div class="panel-head">
+            <div class="head-l">
+              <span class="panel-title">Training progression</span>
+              <div class="segmented" id="chartModeTab">
+                <button class="seg active" data-cmode="loss">Loss &amp; Val</button>
+                <button class="seg" data-cmode="grad">Grads &amp; LR</button>
+              </div>
+            </div>
+            <div class="chart-leg" id="chartLegend">
+              <span class="leg-item"><i class="sw fwd"></i>EMA loss</span>
+              <span class="leg-item"><i class="sw raw"></i>Batch loss</span>
+              <span class="leg-item"><i class="sw pos"></i>Accuracy</span>
+              <span class="leg-item"><i class="sw val"></i>Val loss</span>
+            </div>
+          </div>
+          <div class="chart-wrap" id="chartWrap">
+            <canvas id="chartCanvas"></canvas>
+            <div class="tip hidden" id="chartTip"></div>
+          </div>
+        </div>
+
+        <div class="panel bench-panel">
+          <div class="panel-head">
+            <span class="panel-title">Held-out domain evaluation</span>
+            <span class="mono-sm" id="valPoolMeta">EMA weights · unseen 12% tails</span>
+          </div>
+          <div class="bench-table" id="domainBenchBody">
+            <div class="muted mono-sm">Awaiting validation evaluation…</div>
+          </div>
+        </div>
+
+        <div class="panel chart-panel">
+          <div class="panel-head">
+            <span class="panel-title">Source breakdown</span>
+          </div>
+          <div class="src-chart-wrap" id="srcChartWrap">
+            <canvas id="srcCanvas"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <!-- RIGHT: PREDICTIONS, PROMPT LAB & SNAPSHOTS -->
+      <aside class="rail rail-right">
+        <div class="rail-head">
+          <span class="rail-title">Live predictions</span>
+          <span class="mono-sm" id="predTargetMeta">Target: --</span>
+        </div>
+
+        <div class="pred-list" id="predList">
+          <div class="muted mono-sm">Waiting for first forward pass…</div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="rail-head">
+          <span class="rail-title">Prompt lab</span>
+          <label class="toggle-row">
+            <input type="checkbox" id="autoTestChk" checked>
+            <span class="mono-sm">Auto</span>
+          </label>
+        </div>
+
+        <div class="preset-row" id="promptPresets">
+          <button type="button" class="chip-btn" data-prompt="The ">The</button>
+          <button type="button" class="chip-btn" data-prompt="Neural networks ">Neural net</button>
+          <button type="button" class="chip-btn" data-prompt="In mathematics, ">Math</button>
+          <button type="button" class="chip-btn" data-prompt="def forward(self, ">Python</button>
+        </div>
+
+        <form class="prompt-form" id="promptForm">
+          <input id="promptInput" class="inp mono" value="The " placeholder="Enter test prefix">
+          <button type="submit" class="btn btn-sm">Run</button>
+        </form>
+
+        <div class="decode-row">
+          <label class="dec-field"><span>Temp</span><input type="number" id="tempInput" class="inp inp-xs mono" value="0.82" min="0.05" max="2" step="0.05"></label>
+          <label class="dec-field"><span>Top-p</span><input type="number" id="topPInput" class="inp inp-xs mono" value="0.92" min="0.1" max="1" step="0.02"></label>
+          <label class="dec-field"><span>Top-k</span><input type="number" id="topKInput" class="inp inp-xs mono" value="50" min="0" max="98" step="5"></label>
+          <label class="dec-field"><span>Rep</span><input type="number" id="repInput" class="inp inp-xs mono" value="1.18" min="1.0" max="2" step="0.02"></label>
+          <label class="toggle-row"><input type="checkbox" id="greedyChk"><span class="mono-sm">Greedy</span></label>
+        </div>
+
+        <div class="gen-box" id="genOut">
+          <span class="muted">Model generations appear here as it learns.</span>
+        </div>
+        <div class="gen-meta mono-sm" id="genStatsMeta">Token confidence shading enabled · hover chars to inspect P &amp; H</div>
+
+        <div class="next-bars" id="nextBars"></div>
+
+        <div class="divider"></div>
+
+        <div class="section-sep">
+          <span>Snapshots</span>
+          <span class="mono-sm">Step-by-step generation quality</span>
+        </div>
+        <div class="snap-list" id="snapList"></div>
+      </aside>
+    </section>
+
+  </main>
+
+  <!-- ════════════ APPLIED AI WORKBENCH (4 REAL TOOLS) ════════════ -->
+  <main class="tools-workbench hidden" id="toolsView">
+    <div class="tools-grid">
+
+      <!-- TOOL 1: SmolLM2-135M Live LoRA + Curated RAG Q&A -->
+      <section class="panel tool-card">
+        <div class="panel-head">
+          <div class="head-l">
+            <span class="panel-title">1. Curated RAG + Live LoRA Assistant</span>
+            <span class="badge-mini" id="loraStatusBadge">unloaded</span>
+          </div>
+          <span class="mono-sm" id="loraMeta">SmolLM2-135M-Instruct (~270MB) · Pure PyTorch LoRA</span>
+        </div>
+
+        <div class="tool-bar">
+          <button type="button" class="btn btn-primary btn-sm" id="loraLoadBtn">Load SmolLM2-135M</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="loraTrainBtn">Train +5 LoRA steps</button>
+          <label class="toggle-row">
+            <input type="checkbox" id="loraAutoChk">
+            <span class="mono-sm">Auto-LoRA on archive</span>
+          </label>
+          <span class="mono-sm" style="margin-left:auto" id="loraLossMeta">step 0 · ΔW 0.00</span>
+        </div>
+
+        <div class="preset-row" id="ragPresets">
+          <button type="button" class="chip-btn" data-rag="What are recent findings on neural networks or transformers in these papers?">Papers summary</button>
+          <button type="button" class="chip-btn" data-rag="How does the live trainer server or model architecture work?">Local code</button>
+          <button type="button" class="chip-btn" data-rag="What programming techniques or Python issues appear in StackOverflow docs?">Code Q&amp;A</button>
+        </div>
+
+        <form class="crawl-form" id="ragForm">
+          <input id="ragInput" class="inp" placeholder="Ask a question grounded in your crawled internet + local archive..." autocomplete="off">
+          <button type="submit" class="btn btn-sm" id="ragAskBtn">Ask RAG</button>
+        </form>
+
+        <div class="tool-out" id="ragAnswer">
+          <span class="muted">Ask anything about crawled arXiv papers, Wikipedia, StackOverflow, or your local notes/code.</span>
+        </div>
+
+        <div class="section-sep">
+          <span>Retrieved source citations</span>
+          <span class="mono-sm" id="ragModelMeta">SQLite FTS5 + TF-IDF hybrid retrieval</span>
+        </div>
+        <div class="tool-list" id="ragCitations"></div>
+      </section>
+
+      <!-- TOOL 2: Permanent SQLite Knowledge Archive & Topic Digest -->
+      <section class="panel tool-card">
+        <div class="panel-head">
+          <div class="head-l">
+            <span class="panel-title">2. Permanent SQLite Archive &amp; Digest Radar</span>
+          </div>
+          <span class="mono-sm" id="archStatsMeta">0 archived docs · 0 chars · SQLite FTS5</span>
+        </div>
+
+        <form class="crawl-form" id="archSearchForm">
+          <input id="archSearchInput" class="inp" placeholder="Search full permanent archive or topic (e.g. transformer, pytorch)..." autocomplete="off">
+          <select id="archSourceSel" class="inp inp-sel">
+            <option value="">All sources</option>
+            <option value="arxiv">arxiv</option>
+            <option value="openalex">openalex</option>
+            <option value="europepmc">europepmc</option>
+            <option value="wikipedia">wikipedia</option>
+            <option value="stackexchange">stackexchange</option>
+            <option value="github">github</option>
+            <option value="gutenberg">gutenberg</option>
+            <option value="news">news</option>
+            <option value="local">local</option>
+          </select>
+          <button type="submit" class="btn btn-sm">Search</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="archDigestBtn">Topic Digest</button>
+        </form>
+
+        <div class="q-chips" id="archKeywords"></div>
+        <div class="tool-list tall" id="archOutput">
+          <div class="muted mono-sm">Click Topic Digest or enter keywords to query everything ever ingested.</div>
+        </div>
+      </section>
+
+      <!-- TOOL 3: Perplexity Anomaly Scorer & Lossless Neural Compressor -->
+      <section class="panel tool-card">
+        <div class="panel-head">
+          <div class="head-l">
+            <span class="panel-title">3. Anomaly Scorer &amp; Lossless Neural Compressor</span>
+          </div>
+          <span class="mono-sm">WebNet 1.12M EMA · CE Outlier Detection + 32-bit Arithmetic Codec</span>
+        </div>
+
+        <div class="tool-bar">
+          <button type="button" class="btn btn-ghost btn-sm" id="utilUseActiveBtn">Use active doc</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="utilCorruptBtn">Inject corrupted line</button>
+          <button type="button" class="btn btn-primary btn-sm" id="scoreBtn">Score Anomalies</button>
+          <button type="button" class="btn btn-sm" id="compressBtn">Neural Compress</button>
+        </div>
+
+        <textarea id="utilTextInp" class="tool-textarea mono" rows="5" placeholder="Paste logs, scraped prose, or code to score anomalies or compress bit-for-bit...">Neural networks trained on curated scientific articles learn statistical regularities across syntax and phrasing.
+In causal language modeling, cross-entropy loss measures surprise in bits per character across sliding context windows.
+xzq99#$$ ERROR_CORRUPTED_PACKET_0xDEADBEEF @@@ non_english_gl1tch_!!
+Standard attention layers aggregate information from previous context positions using rotary position embeddings.</textarea>
+
+        <div class="tool-out" id="utilOutput">
+          <span class="muted">Run Score Anomalies to detect out-of-distribution/corrupted lines, or Neural Compress to run exact arithmetic compression &amp; verify byte-exact decode.</span>
+        </div>
+      </section>
+
+      <!-- TOOL 4: Local Code/Notes Trainer & Private Ghost Autocomplete -->
+      <section class="panel tool-card">
+        <div class="panel-head">
+          <div class="head-l">
+            <span class="panel-title">4. Local Notes/Code Trainer &amp; Ghost Autocomplete</span>
+          </div>
+          <span class="mono-sm" id="compMeta">Local folder indexer + private Tab autocomplete</span>
+        </div>
+
+        <form class="crawl-form" id="localIngestForm">
+          <input id="localDirInput" class="inp mono" value="." placeholder="Local folder path (. for project dir, or .md/.py folder)">
+          <button type="submit" class="btn btn-sm" id="localIngestBtn">Index Local Files</button>
+        </form>
+        <div class="status-line" id="localIngestOut">Indexes local notes &amp; source files (skipping .git, binaries &amp; secrets) into both SQLite archive and live training corpus.</div>
+
+        <div class="tool-bar">
+          <span class="sub-label">Private Ghost Editor (press <kbd>Tab</kbd> to accept suggestion)</span>
+          <select id="compEngineSel" class="lr-scale-sel" style="margin-left:auto">
+            <option value="auto" selected>Auto engine</option>
+            <option value="webnet">WebNet 1.1M (~15ms)</option>
+            <option value="lora">SmolLM2-LoRA (fluent)</option>
+          </select>
+          <button type="button" class="btn btn-ghost btn-sm" id="compRunBtn">Suggest</button>
+        </div>
+
+        <textarea id="compInput" class="tool-textarea mono" rows="4" placeholder="Start typing code, notes, or technical text...">def compute_attention_entropy(weights):</textarea>
+        <div class="ghost-preview mono" id="compPreview">
+          <span class="muted">Live inline suggestion appears here — press Tab in editor or click Suggest.</span>
+        </div>
+      </section>
+
+    </div>
+  </main>
+</div>
+<script src="/static/app_v2.js?v=11"></script>
+</body>
+</html>

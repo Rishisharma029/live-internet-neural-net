@@ -1,0 +1,45 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments & secrets
+.venv/
+venv/
+env/
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+
+# Large binary PyTorch checkpoints & temp weights (generated at runtime)
+checkpoints/
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.tmp
+
+# Live SQLite knowledge archive, WAL journals & runtime state
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Runtime logs & PID tracking files
+logs/
+*.log
+*.log.*
+*.pid
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

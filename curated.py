@@ -1,0 +1,787 @@
+"""
+curated.py — Seven professional curated data sources for neural network training.
+
+Sources (all public, no API key required):
+  1. Project Gutenberg  — classic English literature (gutendex.com REST API)
+  2. arXiv              — CS/AI/ML/physics paper abstracts (export.arxiv.org)
+  3. Stack Exchange     — top-voted programming Q&A (api.stackexchange.com)
+  4. Wikipedia          — encyclopedic full-text articles
+  5. Standard Ebooks    — public-domain books, cleaner than raw Gutenberg
+  6. OpenAlex           — research paper abstracts across all disciplines
+  7. GitHub READMEs     — popular ML/AI repositories
+  8. BBC / Reuters RSS  — real-time news text
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import ipaddress
+import random
+import re
+import time
+import unicodedata
+import xml.etree.ElementTree as ET
+from collections import deque
+from urllib.parse import urljoin, urlparse
+
+import httpx
+
+from brain_v2 import WebCorpus, WebDocument, clean_text, quality_score
+
+UA = "WebNetLiveTrainer/2.0 (mailto:webnet-local@example.org) python-httpx"
+
+# Top ML/AI GitHub repos whose READMEs contain high-quality technical English
+ML_REPOS = [
+    "karpathy/nanoGPT", "karpathy/minGPT", "karpathy/makemore",
+    "huggingface/transformers", "openai/whisper",
+    "lucidrains/x-transformers", "lucidrains/vit-pytorch",
+    "microsoft/DeepSpeed", "Lightning-AI/pytorch-lightning",
+    "pytorch/pytorch", "google/jax",
+    "AUTOMATIC1111/stable-diffusion-webui",
+    "openai/CLIP", "CompVis/stable-diffusion",
+    "facebookresearch/llama", "EleutherAI/gpt-neox",
+    "BerriAI/litellm", "guidance-ai/guidance",
+    "run-llama/llama_index", "langchain-ai/langchain",
+    "invoke-ai/InvokeAI", "ggerganov/llama.cpp",
+    "mlc-ai/mlc-llm", "apple/corenet",
+]
+
+ARXIV_CATS = [
+    "cs.AI", "cs.LG", "cs.CL", "cs.NE", "cs.CV",
+    "stat.ML", "cs.RO", "math.OC", "physics.comp-ph", "quant-ph",
+]
+
+SE_TAG_SETS = [
+    "python;machine-learning", "deep-learning;neural-network",
+    "pytorch;neural-network", "natural-language-processing",
+    "computer-vision;convolutional-neural-network",
+    "python;numpy;pandas", "algorithms;graph-theory",
+    "mathematics;linear-algebra", "statistics;probability",
+    "reinforcement-learning", "data-science;feature-engineering",
+    "python;scikit-learn", "bert;transformers;nlp",
+]
+
+NEWS_RSS = [
+    "https://feeds.bbci.co.uk/news/technology/rss.xml",
+    "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
+    "https://feeds.npr.org/1001/rss.xml",
+    "https://feeds.npr.org/1019/rss.xml",
+]
+
+
+def _is_safe(url: str) -> bool:
+    try:
+        p = urlparse(url)
+    except Exception:
+        return False
+    if p.scheme not in ("http", "https") or not p.netloc:
+        return False
+    host = (p.hostname or "").lower()
+    if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            return False
+    except ValueError:
+        pass
+    return True
+
+
+def _strip_html(raw: str) -> str:
+    text = re.sub(r"<[^>]{1,400}>", " ", raw)
+    text = html.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _clean_gutenberg(raw: str) -> str:
+    """Remove Gutenberg boilerplate header/footer."""
+    for marker in ("*** START OF THE PROJECT", "*** START OF THIS PROJECT"):
+        idx = raw.upper().find(marker)
+        if idx != -1:
+            raw = raw[idx + 100:]
+            break
+    for marker in ("*** END OF THE PROJECT", "*** END OF THIS PROJECT"):
+        idx = raw.upper().find(marker)
+        if idx != -1:
+            raw = raw[:idx]
+            break
+    return raw
+
+
+class CuratedCrawler:
+    """
+    Autonomous crawler cycling through 7 high-quality curated sources.
+    Compatible with AutonomousWebCrawler interface expected by server.py.
+    """
+
+    SOURCE_WEIGHTS = {
+        "arxiv":         2.5,   # ML/science density
+        "wikipedia":     2.2,   # encyclopedic full text
+        "openalex":      2.0,   # research abstracts
+        "stackexchange": 1.8,   # technical Q&A
+        "europepmc":     1.6,   # peer-reviewed science papers
+        "github":        1.3,   # ML README docs
+        "gutenberg":     1.4,   # classic English literature
+        "news":          1.2,   # real-time tech/science news
+    }
+
+    def __init__(self, corpus: WebCorpus) -> None:
+        self.corpus         = corpus
+        self.auto_crawl     = True
+        self.source_mode    = "curated"
+        self.priority_targets: deque[tuple[str, str]] = deque(maxlen=80)
+        self.discovered_urls: deque[str]              = deque(maxlen=60)
+
+        self.events: deque[dict]       = deque(maxlen=50)
+        self.current_status            = "Starting curated crawl"
+        self.source_counts: dict[str, int] = {k: 0 for k in self.SOURCE_WEIGHTS}
+        self.enabled_sources: set[str]     = set(self.SOURCE_WEIGHTS.keys())
+        self.source_health: dict[str, dict] = {
+            k: {"ok": 0, "err": 0, "streak_err": 0, "cooldown_until": 0.0, "last_err": ""}
+            for k in self.SOURCE_WEIGHTS
+        }
+
+        self._client: httpx.AsyncClient | None = None
+
+        # State per source
+        self._wiki_titles: deque[str] = deque(maxlen=120)
+        self._gutenberg_pages_tried: set[int] = set()
+        self._arxiv_start              = 0
+        self._se_page                  = 1
+        self._github_pool              = list(ML_REPOS)
+        random.shuffle(self._github_pool)
+        self._openalex_cursor: str | None = None
+
+    # ------------------------------------------------------------------
+    # Public interface (matches AutonomousWebCrawler)
+    # ------------------------------------------------------------------
+
+    def toggle_source(self, source: str, enabled: bool | None = None) -> list[str]:
+        if source not in self.SOURCE_WEIGHTS:
+            return sorted(self.enabled_sources)
+        if enabled is None:
+            enabled = source not in self.enabled_sources
+        if enabled:
+            self.enabled_sources.add(source)
+        elif len(self.enabled_sources) > 1:
+            self.enabled_sources.discard(source)
+        return sorted(self.enabled_sources)
+
+    def enqueue_user_input(self, raw_input: str) -> str:
+        val = raw_input.strip()
+        if not val:
+            return "empty"
+        if val.startswith(("http://", "https://")) or ("." in val and " " not in val):
+            url = val if "://" in val else f"https://{val}"
+            if not _is_safe(url):
+                self._log("Blocked", f"Non-public URL rejected: {url}", ok=False)
+                return "blocked"
+            self.priority_targets.appendleft(("url", url))
+            self._log("Queued URL", url, url=url)
+            return "url"
+        # Queue both arXiv search + Wikipedia search for topic queries
+        self.priority_targets.appendleft(("arxiv_topic", val))
+        self.priority_targets.appendleft(("topic", val))
+        self._log("Queued topic", f"{val} (Wiki + arXiv)")
+        return "topic"
+
+    async def fetch_one(self) -> WebDocument | None:
+        client = await self._get_client()
+        try:
+            if self.priority_targets:
+                kind, value = self.priority_targets.popleft()
+                if kind == "url":
+                    return await self._fetch_html(client, value, source="user-url")
+                if kind == "arxiv_topic":
+                    docs = await self._fetch_arxiv_topic(client, value)
+                    return docs[0] if docs else None
+                return await self._fetch_wiki_topic(client, value)
+
+            source = self._pick_source()
+            handler = getattr(self, f"_fetch_{source}", None)
+            if handler:
+                h = self.source_health.get(source)
+                try:
+                    docs = await handler(client)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if h:
+                        h["err"] += 1
+                        h["streak_err"] += 1
+                        h["last_err"] = str(exc)[:100]
+                        h["cooldown_until"] = time.time() + min(120.0, 12.0 * (2 ** min(3, h["streak_err"] - 1)))
+                    self._log("Error", f"[{source}] {str(exc)[:130]}", ok=False)
+                    return None
+                if docs:
+                    if h:
+                        h["ok"] += len(docs)
+                        h["streak_err"] = 0
+                        h["cooldown_until"] = 0.0
+                    return docs[0]
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._log("Error", str(exc)[:160], ok=False)
+        return None
+
+    async def close(self) -> None:
+        if self._client and not self._client.is_closed:
+            await self._client.aclose()
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _pick_source(self) -> str:
+        now = time.time()
+        candidates = [
+            s for s in self.SOURCE_WEIGHTS
+            if s in self.enabled_sources
+            and self.source_health[s]["cooldown_until"] <= now
+        ]
+        if not candidates:
+            candidates = [s for s in self.SOURCE_WEIGHTS if s in self.enabled_sources] or list(self.SOURCE_WEIGHTS)
+        weights = [self.SOURCE_WEIGHTS[s] for s in candidates]
+        return random.choices(candidates, weights=weights, k=1)[0]
+
+    def _log(self, status: str, detail: str, url: str = "", ok: bool = True) -> None:
+        self.current_status = status
+        self.events.appendleft({
+            "ts": time.time(), "status": status,
+            "detail": detail, "url": url, "ok": ok,
+        })
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                headers={"User-Agent": UA},
+                follow_redirects=True, timeout=12.0,
+            )
+        return self._client
+
+    def _ingest(self, url: str, title: str, source: str, raw: str) -> WebDocument | None:
+        doc = self.corpus.add_document(url=url, title=title, source=source, raw_text=raw)
+        if doc:
+            self.source_counts[source] = self.source_counts.get(source, 0) + 1
+            self._log("Ingested", f"[{source}] {title[:55]} · q={doc.quality:.2f}", url)
+        return doc
+
+    # ------------------------------------------------------------------
+    # Source 1: Project Gutenberg + Wikisource Classic Literature
+    # ------------------------------------------------------------------
+
+    async def _fetch_gutenberg(self, client: httpx.AsyncClient) -> list[WebDocument]:
+        if len(self._gutenberg_pages_tried) >= 55:
+            self._gutenberg_pages_tried.clear()
+        page = random.randint(1, 60)
+        while page in self._gutenberg_pages_tried and len(self._gutenberg_pages_tried) < 55:
+            page = random.randint(1, 60)
+        self._gutenberg_pages_tried.add(page)
+
+        results: list[WebDocument] = []
+        try:
+            self._log("Fetching", f"Project Gutenberg page {page}")
+            res = await client.get(
+                "https://gutendex.com/books/",
+                params={"mime_type": "text/plain", "languages": "en", "page": page},
+                timeout=8.0,
+            )
+            res.raise_for_status()
+            books = res.json().get("results", [])
+            random.shuffle(books)
+
+            for book in books[:4]:
+                if len(results) >= 1:
+                    break
+                title = book.get("title", "")
+                authors = [a.get("name", "") for a in book.get("authors", [])]
+                full_title = f"{title} — {', '.join(authors[:2]) or 'Unknown'}"
+                formats = book.get("formats", {})
+                txt_url = next(
+                    (v for k, v in formats.items() if "text/plain" in k and v and "www.gutenberg.org" not in v),
+                    next((v for k, v in formats.items() if "text/plain" in k and v), None),
+                )
+                if not txt_url or not _is_safe(txt_url) or txt_url in self.corpus.visited_urls:
+                    continue
+                try:
+                    self._log("Downloading", f"Gutenberg: {title[:40]}", txt_url)
+                    r = await client.get(txt_url, timeout=10.0)
+                    r.raise_for_status()
+                    raw = _clean_gutenberg(r.text)
+                    if len(raw) > 16000:
+                        off = random.randint(0, len(raw) - 16000)
+                        raw = raw[off: off + 16000]
+                    doc = self._ingest(txt_url, full_title, "gutenberg", raw)
+                    if doc:
+                        results.append(doc)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        if results:
+            return results
+
+        # Reliable fast fallback: classic English works from Wikisource MediaWiki API
+        self._log("Fetching", "Wikisource classic prose")
+        r = await client.get(
+            "https://en.wikisource.org/w/api.php",
+            params={
+                "action": "query", "generator": "random", "grnnamespace": 0, "grnlimit": 3,
+                "prop": "extracts|info", "inprop": "url", "explaintext": 1, "format": "json",
+            },
+        )
+        r.raise_for_status()
+        for page_obj in r.json().get("query", {}).get("pages", {}).values():
+            url = page_obj.get("fullurl") or ""
+            extract = page_obj.get("extract", "")
+            title = page_obj.get("title", "Wikisource Work")
+            if url and len(extract) >= 400:
+                doc = self._ingest(url, title, "gutenberg", extract)
+                if doc:
+                    results.append(doc)
+        return results
+
+    # ------------------------------------------------------------------
+    # Source 2: arXiv CS / ML / AI papers
+    # ------------------------------------------------------------------
+
+    def _parse_arxiv_atom(self, xml_text: str, shuffle: bool = True, limit: int = 5) -> list[WebDocument]:
+        results: list[WebDocument] = []
+        try:
+            root    = ET.fromstring(xml_text)
+            ns      = {"a": "http://www.w3.org/2005/Atom"}
+            entries = root.findall("a:entry", ns)
+            if shuffle:
+                random.shuffle(entries)
+            for entry in entries[:limit]:
+                t_el  = entry.find("a:title",   ns)
+                s_el  = entry.find("a:summary", ns)
+                id_el = entry.find("a:id",      ns)
+                if t_el is None or s_el is None:
+                    continue
+                title    = re.sub(r"\s+", " ", t_el.text or "").strip()
+                abstract = re.sub(r"\s+", " ", s_el.text or "").strip()
+                url      = (id_el.text or "").strip()
+                authors  = [
+                    n_el.text
+                    for a in entry.findall("a:author", ns)
+                    for n_el in [a.find("a:name", ns)]
+                    if n_el is not None and n_el.text
+                ]
+                cats_found = [
+                    c.attrib.get("term", "")
+                    for c in entry.findall("a:category", ns)
+                ]
+                body = (
+                    f"Title: {title}\n"
+                    f"Authors: {', '.join(authors[:4])}\n"
+                    f"Categories: {', '.join(cats_found[:4])}\n\n"
+                    f"Abstract:\n{abstract}"
+                )
+                doc = self._ingest(url, title, "arxiv", body)
+                if doc:
+                    results.append(doc)
+        except ET.ParseError:
+            pass
+        return results
+
+    async def _fetch_arxiv(self, client: httpx.AsyncClient) -> list[WebDocument]:
+        cats  = random.sample(ARXIV_CATS, min(3, len(ARXIV_CATS)))
+        query = " OR ".join(f"cat:{c}" for c in cats)
+        start = random.randint(0, 1500)
+        self._log("Fetching", f"arXiv: {', '.join(cats)}")
+
+        res = await client.get(
+            "https://export.arxiv.org/api/query",
+            params={
+                "search_query": query,
+                "start":        start,
+                "max_results":  10,
+                "sortBy":       "submittedDate",
+                "sortOrder":    "descending",
+            },
+        )
+        res.raise_for_status()
+        return self._parse_arxiv_atom(res.text, shuffle=True, limit=5)
+
+    async def _fetch_arxiv_topic(self, client: httpx.AsyncClient, query: str) -> list[WebDocument]:
+        clean_q = re.sub(r"[^\w\s-]", " ", query).strip()
+        if not clean_q:
+            return []
+        self._log("Searching", f"arXiv topic: {clean_q[:40]}")
+        res = await client.get(
+            "https://export.arxiv.org/api/query",
+            params={
+                "search_query": f"all:{clean_q}",
+                "start":        0,
+                "max_results":  6,
+                "sortBy":       "relevance",
+            },
+        )
+        res.raise_for_status()
+        return self._parse_arxiv_atom(res.text, shuffle=False, limit=3)
+
+    # ------------------------------------------------------------------
+    # Source 3: Stack Exchange (Stack Overflow top-voted Q&A)
+    # ------------------------------------------------------------------
+
+    async def _fetch_stackexchange(self, client: httpx.AsyncClient) -> list[WebDocument]:
+        tags = random.choice(SE_TAG_SETS)
+        page = random.randint(1, 80)
+        self._log("Fetching", f"StackOverflow: {tags}")
+
+        res = await client.get(
+            "https://api.stackexchange.com/2.3/questions",
+            params={
+                "order":    "desc",
+                "sort":     "votes",
+                "site":     "stackoverflow",
+                "filter":   "withbody",
+                "tagged":   tags,
+                "pagesize": 8,
+                "page":     page,
+            },
+        )
+        res.raise_for_status()
+
+        results: list[WebDocument] = []
+        for item in res.json().get("items", [])[:4]:
+            qtitle = html.unescape(item.get("title", ""))
+            body   = _strip_html(item.get("body", ""))
+            url    = item.get("link", f"https://stackoverflow.com/q/{item.get('question_id')}")
+            text   = f"Question: {qtitle}\n\n{body}"
+            doc    = self._ingest(url, qtitle, "stackexchange", text)
+            if doc:
+                results.append(doc)
+
+        return results
+
+    # ------------------------------------------------------------------
+    # Source 4: Wikipedia (full article text via MediaWiki API)
+    # ------------------------------------------------------------------
+
+    async def _fetch_wikipedia(self, client: httpx.AsyncClient) -> list[WebDocument]:
+        if self._wiki_titles and random.random() < 0.6:
+            title = self._wiki_titles.popleft()
+            return await self._fetch_wiki_article(client, title)
+
+        self._log("Fetching", "Random Wikipedia articles")
+        r = await client.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action":      "query",
+                "generator":   "random",
+                "grnnamespace": 0,
+                "grnlimit":    3,
+                "prop":        "extracts|links|info",
+                "inprop":      "url",
+                "explaintext": 1,
+                "pllimit":     15,
+                "plnamespace": 0,
+                "format":      "json",
+            },
+        )
+        r.raise_for_status()
+        pages = r.json().get("query", {}).get("pages", {})
+        results: list[WebDocument] = []
+        for page in pages.values():
+            title   = page.get("title", "")
+            url     = page.get("fullurl") or f"https://en.wikipedia.org/wiki/{title}"
+            extract = page.get("extract", "")
+            for link in page.get("links", []):
+                lt = link.get("title", "")
+                if lt and ":" not in lt:
+                    self._wiki_titles.append(lt)
+            doc = self._ingest(url, title, "wikipedia", extract)
+            if doc:
+                results.append(doc)
+        return results
+
+    async def _fetch_wiki_topic(self, client: httpx.AsyncClient, query: str) -> WebDocument | None:
+        self._log("Searching", f"Wikipedia: {query}")
+        res = await client.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={"action": "opensearch", "search": query, "limit": 5, "format": "json"},
+        )
+        res.raise_for_status()
+        payload = res.json()
+        titles  = payload[1] if len(payload) > 1 else []
+        if not titles:
+            return None
+        for extra in titles[1:]:
+            self._wiki_titles.appendleft(extra)
+        docs = await self._fetch_wiki_article(client, titles[0])
+        return docs[0] if docs else None
+
+    async def _fetch_wiki_article(
+        self, client: httpx.AsyncClient, title: str
+    ) -> list[WebDocument]:
+        res = await client.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action":     "query",
+                "prop":       "extracts|links|info",
+                "inprop":     "url",
+                "explaintext": 1,
+                "pllimit":    15,
+                "plnamespace": 0,
+                "titles":     title,
+                "format":     "json",
+            },
+        )
+        res.raise_for_status()
+        pages   = res.json().get("query", {}).get("pages", {})
+        results: list[WebDocument] = []
+        for page in pages.values():
+            url     = page.get("fullurl") or f"https://en.wikipedia.org/wiki/{title}"
+            extract = page.get("extract", "")
+            # Queue linked Wikipedia articles for future fetches
+            for link in page.get("links", []):
+                lt = link.get("title", "")
+                if lt and ":" not in lt:
+                    self._wiki_titles.append(lt)
+            doc = self._ingest(url, page.get("title", title), "wikipedia", extract)
+            if doc:
+                results.append(doc)
+        return results
+
+    # ------------------------------------------------------------------
+    # Source 5: Europe PMC (peer-reviewed biomedical/AI/science papers)
+    # ------------------------------------------------------------------
+
+    async def _fetch_europepmc(self, client: httpx.AsyncClient) -> list[WebDocument]:
+        topics = [
+            "neural network", "machine learning", "artificial intelligence",
+            "neuroscience", "genetics genome", "quantum mechanics",
+            "climate science", "structural biology",
+        ]
+        q = random.choice(topics)
+        page = random.randint(1, 25)
+        self._log("Fetching", f"Europe PMC: {q} (p.{page})")
+        res = await client.get(
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+            params={"query": q, "format": "json", "pageSize": 10, "page": page, "resultType": "core"},
+        )
+        res.raise_for_status()
+        items = res.json().get("resultList", {}).get("result", [])
+        random.shuffle(items)
+        results: list[WebDocument] = []
+        for item in items[:5]:
+            title = item.get("title") or ""
+            abstract = _strip_html(item.get("abstractText") or "")
+            if not abstract or len(abstract) < 300:
+                continue
+            pmid = item.get("pmid") or item.get("id") or ""
+            url = f"https://europepmc.org/article/MED/{pmid}" if pmid else f"https://europepmc.org/search?query={q}"
+            authors = item.get("authorString") or ""
+            journal = item.get("journalTitle") or ""
+            body = (
+                f"Title: {title}\n"
+                f"Authors: {authors}\n"
+                f"Journal: {journal}\n\n"
+                f"Abstract:\n{abstract}"
+            )
+            doc = self._ingest(url, title, "europepmc", body)
+            if doc:
+                results.append(doc)
+        return results
+
+    # ------------------------------------------------------------------
+    # Source 6: OpenAlex (research paper metadata & abstracts)
+    # ------------------------------------------------------------------
+
+    async def _fetch_openalex(self, client: httpx.AsyncClient) -> list[WebDocument]:
+        # Sample from broad disciplines
+        concept_ids = [
+            "C41008148",   # Computer Science
+            "C154945302",  # Artificial Intelligence
+            "C2522767166", # Data Science
+            "C33923547",   # Mathematics
+            "C121332964",  # Physics
+            "C86803240",   # Biology
+            "C185592680",  # Chemistry
+        ]
+        concept = random.choice(concept_ids)
+        page    = random.randint(1, 80)
+        self._log("Fetching", f"OpenAlex papers (concept {concept})")
+
+        try:
+            res = await client.get(
+                "https://api.openalex.org/works",
+                params={
+                    "filter":   f"concepts.id:{concept},is_oa:true",
+                    "sort":     "cited_by_count:desc",
+                    "per-page": 10,
+                    "page":     page,
+                    "mailto":   "webnet@localhost",
+                },
+            )
+            res.raise_for_status()
+            items = res.json().get("results", [])
+            results: list[WebDocument] = []
+            random.shuffle(items)
+            for item in items[:5]:
+                title = item.get("title") or ""
+                doi   = item.get("doi") or ""
+                url   = doi if doi else f"https://openalex.org/{item.get('id','')}"
+
+                # Reconstruct abstract from inverted index
+                inv_abs = item.get("abstract_inverted_index") or {}
+                if inv_abs:
+                    word_pos: list[tuple[int, str]] = []
+                    for word, positions in inv_abs.items():
+                        for p in positions:
+                            word_pos.append((p, word))
+                    word_pos.sort()
+                    abstract = " ".join(w for _, w in word_pos)
+                else:
+                    abstract = ""
+
+                if not abstract:
+                    continue
+
+                concepts  = [c.get("display_name", "") for c in (item.get("concepts") or [])[:5]]
+                authors_l = (item.get("authorships") or [])[:4]
+                authors   = [
+                    a.get("author", {}).get("display_name", "")
+                    for a in authors_l
+                ]
+                body = (
+                    f"Title: {title}\n"
+                    f"Authors: {', '.join(filter(None, authors))}\n"
+                    f"Concepts: {', '.join(filter(None, concepts))}\n\n"
+                    f"Abstract:\n{abstract}"
+                )
+                doc = self._ingest(url, title, "openalex", body)
+                if doc:
+                    results.append(doc)
+            return results
+        except Exception as exc:
+            self._log("Error", f"OpenAlex: {exc}", ok=False)
+            return []
+
+    # ------------------------------------------------------------------
+    # Source 7: GitHub ML/AI README files
+    # ------------------------------------------------------------------
+
+    async def _fetch_github(self, client: httpx.AsyncClient) -> list[WebDocument]:
+        if not self._github_pool:
+            self._github_pool = list(ML_REPOS)
+            random.shuffle(self._github_pool)
+        repo     = self._github_pool.pop()
+        raw_url  = f"https://raw.githubusercontent.com/{repo}/master/README.md"
+        api_url  = f"https://api.github.com/repos/{repo}/readme"
+        self._log("Fetching", f"GitHub README: {repo}", raw_url)
+
+        for branch in ("main", "master"):
+            url = f"https://raw.githubusercontent.com/{repo}/{branch}/README.md"
+            if url in self.corpus.visited_urls:
+                continue
+            try:
+                r = await client.get(url, timeout=12)
+                if r.status_code == 200 and len(r.text) > 400:
+                    text = re.sub(r"\[!\[.*?\]\(.*?\)\]\(.*?\)", "", r.text)
+                    text = re.sub(r"!\[.*?\]\(.*?\)", "", text)
+                    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+                    text = re.sub(r"<.*?>", " ", text)
+                    doc  = self._ingest(url, f"README: {repo}", "github", text)
+                    if doc:
+                        return [doc]
+            except Exception:
+                pass
+        return []
+
+    # ------------------------------------------------------------------
+    # Source 8: News RSS (BBC Technology + Science, NYT Tech)
+    # ------------------------------------------------------------------
+
+    async def _fetch_news(self, client: httpx.AsyncClient) -> list[WebDocument]:
+        feed_url = random.choice(NEWS_RSS)
+        self._log("Fetching", f"News RSS: {feed_url}")
+        try:
+            res = await client.get(feed_url, timeout=10)
+            res.raise_for_status()
+            root  = ET.fromstring(res.text)
+            items = root.findall(".//item")
+            random.shuffle(items)
+            results: list[WebDocument] = []
+            for item in items[:6]:
+                link_el = item.find("link")
+                title_el= item.find("title")
+                desc_el = item.find("description")
+                if link_el is None or title_el is None:
+                    continue
+                link  = link_el.text or ""
+                title = title_el.text or ""
+                desc  = _strip_html(desc_el.text or "") if desc_el is not None else ""
+                if not link or not _is_safe(link) or link in self.corpus.visited_urls:
+                    continue
+                # Fetch full article
+                try:
+                    art = await client.get(link, timeout=10)
+                    if "text/html" in art.headers.get("content-type", ""):
+                        from bs4 import BeautifulSoup
+                        soup = BeautifulSoup(art.text, "html.parser")
+                        for tag in soup(["script", "style", "nav", "footer", "aside"]):
+                            tag.decompose()
+                        paras = [p.get_text(" ", strip=True) for p in soup.find_all("p")]
+                        body  = "\n".join(p for p in paras if len(p) > 40)
+                        if len(body) < 300:
+                            body = desc
+                    else:
+                        body = desc
+                except Exception:
+                    body = desc
+                full_text = f"{title}\n\n{body}"
+                doc = self._ingest(link, title, "news", full_text)
+                if doc:
+                    results.append(doc)
+                if len(results) >= 2:
+                    break
+            return results
+        except Exception as exc:
+            self._log("Error", f"News RSS: {exc}", ok=False)
+            return []
+
+    # ------------------------------------------------------------------
+    # Generic HTML fetcher (for user-submitted URLs)
+    # ------------------------------------------------------------------
+
+    async def _fetch_html(
+        self, client: httpx.AsyncClient, url: str, source: str = "web"
+    ) -> WebDocument | None:
+        if not _is_safe(url) or url in self.corpus.visited_urls:
+            return None
+        self._log("Crawling", url, url=url)
+        try:
+            res   = await client.get(url, timeout=12)
+            ctype = res.headers.get("content-type", "").lower()
+            if res.status_code >= 400:
+                return None
+            if "text/plain" in ctype:
+                return self._ingest(url, urlparse(url).netloc, source, res.text)
+            if "text/html" not in ctype:
+                return None
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(res.text, "html.parser")
+            for tag in soup(["script", "style", "noscript", "svg", "nav", "footer", "aside"]):
+                tag.decompose()
+            title  = (soup.title.string.strip() if soup.title and soup.title.string else "") or url
+            chunks = [el.get_text(" ", strip=True) for el in soup.find_all(["h1", "h2", "p", "li"])]
+            body   = "\n".join(c for c in chunks if len(c) > 30)
+            if len(body) < 300:
+                body = soup.get_text("\n", strip=True)
+            # Collect outbound links
+            for a in soup.find_all("a", href=True):
+                nxt = urljoin(url, a["href"]).split("#")[0]
+                if _is_safe(nxt) and nxt not in self.corpus.visited_urls:
+                    if not nxt.endswith((".pdf", ".zip", ".png", ".jpg", ".css", ".js")):
+                        self.discovered_urls.append(nxt)
+            return self._ingest(url, title, source, body)
+        except Exception as exc:
+            self._log("Error", f"HTML fetch {url}: {exc}", ok=False)
+            return None
