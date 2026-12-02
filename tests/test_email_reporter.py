@@ -1,0 +1,188 @@
+"""Tests for standalone and cloud email_reporter.py."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import smtplib
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import email_reporter as er  # noqa: E402
+
+
+def test_load_env_and_resolve_settings(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        '# comment\nGMAIL_APP_PASSWORD="abcd efgh ijkl mnop"\nREPORT_TO_EMAIL=dest@example.com\nSMTP_PORT=587\n',
+        encoding="utf-8",
+    )
+    for key in (
+        "GMAIL_APP_PASSWORD",
+        "SMTP_PASS",
+        "SMTP_USER",
+        "REPORT_FROM_EMAIL",
+        "REPORT_TO_EMAIL",
+        "SMTP_PORT",
+        "HEARTBEAT_GIST_ID",
+        "HEARTBEAT_GH_TOKEN",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    cfg = er.load_env_config(env_file)
+    settings = er.resolve_smtp_settings(cfg)
+    assert settings["password"] == "abcdefghijklmnop"
+    assert settings["recipient"] == "dest@example.com"
+    assert settings["sender"] == er.DEFAULT_EMAIL
+    assert settings["port"] == 587
+
+
+def test_build_report_online_escapes_and_formats():
+    snap = {
+        "online": True,
+        "captured_at": "2026-12-02 20:15:00 +05:30",
+        "state": {
+            "running": True,
+            "speed_mode": "live",
+            "step": 69400,
+            "tokens_seen": 88900000,
+            "ema_loss": 1.4,
+            "ema_acc": 60.5,
+            "val_loss": 1.55,
+            "best_val_loss": 1.1149,
+            "val_metrics": {"val_bpc": 2.2, "val_ppl": 4.7, "val_acc": 56.0},
+            "checkpoint": {"last_saved_step": 69346},
+            "regression_alert": {"message": "Fixed <ok>"},
+            "crawler": {"auto_crawl": True, "source_mode": "curated+robots"},
+        },
+        "archive": {
+            "total_docs": 4970,
+            "total_chars": 11355000,
+            "avg_quality": 0.818,
+            "db_kb": 21948.0,
+            "by_source": [{"source": "arxiv", "count": 2160}],
+        },
+        "benchmark": {
+            "latest": {
+                "step": 69374,
+                "bench_loss": 1.8269,
+                "bench_bpb": 2.626,
+                "bench_acc": 48.3,
+                "domains": [
+                    {
+                        "domain": "Science & AI",
+                        "loss": 1.5419,
+                        "bpb": 2.226,
+                        "ppl": 4.67,
+                        "acc": 53.6,
+                        "delta_vs_best": -0.0026,
+                    },
+                ],
+            }
+        },
+        "robots": {
+            "stats": {
+                "robots_allowed": 4,
+                "robots_blocked": 0,
+                "pending_sitemaps": 3,
+                "frontier_size": 10,
+                "errors_429": 0,
+                "errors_403": 0,
+            }
+        },
+    }
+    subject, text_body, html_body = er.build_report(snap)
+    assert subject == "WebNet v2 Progress Report - Step 69400"
+    assert "69,400" in html_body
+    assert "Fixed &lt;ok&gt;" in html_body
+    assert "Science &amp; AI" in html_body
+    assert "4,970 docs" in text_body
+
+
+def test_build_report_offline():
+    snap = {
+        "online": False,
+        "captured_at": "2026-12-02 20:15:00 +05:30",
+        "base_url": "http://127.0.0.1:8000",
+        "error": "connection refused",
+    }
+    subject, text_body, html_body = er.build_report(snap)
+    assert "Offline" in subject
+    assert "connection refused" in text_body
+    assert "Server Offline" in html_body
+
+
+def test_build_cloud_report_detects_stale_laptop():
+    gist_state = {
+        "last_heartbeat_utc": 1000.0,
+        "last_heartbeat_iso": "2026-12-02 20:20:00 +05:30",
+        "last_email_utc": 1000.0,
+        "snapshot": {
+            "online": True,
+            "state": {"step": 69625, "tokens_seen": 89000000, "running": True, "crawler": {"auto_crawl": True}},
+            "archive": {"total_docs": 4980, "total_chars": 11360000, "avg_quality": 0.818},
+            "benchmark": {"latest": {"step": 69600, "bench_loss": 1.82, "bench_bpb": 2.61, "bench_acc": 48.5}},
+            "robots": {"stats": {}},
+        },
+    }
+    subject, text_body, html_body = er.build_cloud_report(gist_state, now_ts=1000.0 + 40 * 60)
+    assert "Offline Alert - Laptop Closed (Last Step 69625)" in subject
+    assert "OFFLINE" in text_body
+    assert "40 minutes ago" in html_body
+    assert "69,625" in html_body
+
+
+def test_run_cloud_check_skips_when_recent_email_sent(monkeypatch):
+    monkeypatch.setenv("HEARTBEAT_GIST_ID", "gist123")
+    monkeypatch.setenv("HEARTBEAT_GH_TOKEN", "tok123")
+    monkeypatch.setenv("GMAIL_APP_PASSWORD", "abcd1234abcd1234")
+    now = 1_800_000_000.0
+    monkeypatch.setattr(er.time, "time", lambda: now)
+    monkeypatch.setattr(
+        er,
+        "read_gist_state",
+        lambda gid, tok: {
+            "last_email_utc": now - 600.0,
+            "last_email_source": "laptop",
+            "last_heartbeat_utc": now - 300.0,
+            "snapshot": {"online": True},
+        },
+    )
+    called = []
+    monkeypatch.setattr(er, "send_smtp_email", lambda *a, **kw: called.append(a))
+    rc = er.run_cloud_check(dry_run=False, force=False)
+    assert rc == 0
+    assert called == []
+
+
+def test_send_smtp_email_uses_ssl_and_sends(monkeypatch):
+    sent_calls = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=20, context=None):
+            sent_calls.append(("init", host, port))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def login(self, user, password):
+            sent_calls.append(("login", user, password))
+
+        def sendmail(self, from_addr, to_addrs, msg_str):
+            sent_calls.append(("sendmail", from_addr, to_addrs, "Subject: Test Subj" in msg_str))
+
+    monkeypatch.setattr(smtplib, "SMTP_SSL", FakeSMTP)
+    settings = {
+        "host": "smtp.gmail.com",
+        "port": 465,
+        "sender": "sender@gmail.com",
+        "recipient": "dest@gmail.com",
+        "password": "secretpassword12",
+    }
+    er.send_smtp_email(settings, "Test Subj", "plain", "<b>html</b>")
+    assert ("init", "smtp.gmail.com", 465) in sent_calls
+    assert ("login", "sender@gmail.com", "secretpassword12") in sent_calls
+    assert ("sendmail", "sender@gmail.com", ["dest@gmail.com"], True) in sent_calls
