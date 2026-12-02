@@ -97,10 +97,48 @@ def test_build_report_online_escapes_and_formats():
     assert "Fixed &lt;ok&gt;" in html_body
     assert "Science &amp; AI" in html_body
     assert "4,970 docs" in text_body
-    assert "Neural Network Progress (100% Scale)" in html_body
-    assert "Live Architecture &amp; Training Flowcharts" in html_body
+    assert "Neural Network Mastery Breakdown (100% Scale)" in html_body
+    assert "cid:loss_chart" in html_body
+    assert "cid:domain_chart" in html_body
+    assert "cid:pipeline_diagram" in html_body
     assert "Phase 1: Forward" in html_body
     assert "88.9%" in html_body  # 88.9M / 100M token milestone
+
+
+def test_render_inline_images_produces_valid_pngs():
+    snap = {
+        "online": True,
+        "state": {
+            "step": 75000,
+            "tokens_seen": 95_000_000,
+            "initial_loss": 4.585,
+            "ema_loss": 1.45,
+            "val_loss": 1.60,
+            "loss_history": [
+                {"step": 74900, "loss": 1.8, "ema_loss": 1.6, "val_loss": 1.7},
+                {"step": 74950, "loss": 1.2, "ema_loss": 1.5, "val_loss": 1.62},
+                {"step": 75000, "loss": 1.5, "ema_loss": 1.45, "val_loss": 1.60},
+            ],
+            "crawler": {"robots_stats": {"stats": {"robots_allowed": 50, "frontier_size": 20}}},
+        },
+        "archive": {"total_docs": 6000},
+        "benchmark": {
+            "latest": {
+                "bench_loss": 1.68,
+                "bench_bpb": 2.41,
+                "bench_acc": 50.5,
+                "domains": [
+                    {"domain": "Science & AI", "loss": 1.4, "acc": 56.0},
+                    {"domain": "Code & Tech", "loss": 1.8, "acc": 49.0},
+                ],
+            }
+        },
+    }
+    imgs = er.render_inline_images(snap)
+    assert set(imgs.keys()) == {"pipeline_diagram", "loss_chart", "domain_chart"}
+    for png_bytes in imgs.values():
+        assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        assert len(png_bytes) > 500
 
 
 def test_compute_training_percentages_bounds():
