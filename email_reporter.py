@@ -123,6 +123,11 @@ def resolve_smtp_settings(cfg: dict[str, str]) -> dict[str, object]:
 
 def _fetch_json(url: str, timeout: float = 5.0) -> dict:
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    host = (urllib.request.urlparse(url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
