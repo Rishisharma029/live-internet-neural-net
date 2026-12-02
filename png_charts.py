@@ -351,7 +351,14 @@ def render_domain_bars_png(snapshot: dict, width: int = 760, height: int = 240) 
     return c.to_png()
 
 
-def render_pipeline_diagram_png(snapshot: dict, pcts: dict[str, object], width: int = 760, height: int = 235) -> bytes:
+def render_pipeline_diagram_png(
+    snapshot: dict,
+    pcts: dict[str, object],
+    width: int = 760,
+    height: int = 235,
+    is_offline: bool = False,
+    age_min: float | None = None,
+) -> bytes:
     """Render full-system live architecture flowchart as a high-contrast dark PNG."""
     c = Canvas(width, height, bg=(11, 17, 32))
     c.stroke_rect(0, 0, width, height, (30, 41, 59), thickness=2)
@@ -363,7 +370,10 @@ def render_pipeline_diagram_png(snapshot: dict, pcts: dict[str, object], width: 
     rb = (snapshot.get("robots") or {}).get("stats") or (crawler.get("robots_stats") or {}).get("stats") or {}
 
     c.fill_rect(2, 2, width - 4, 40, (15, 23, 42))
-    c.draw_text(18, 15, "WEBNET V2 LIVE ARCHITECTURE & FAILOVER FLOWCHART", (241, 245, 249), scale=2)
+    c.draw_text(18, 15, "WEBNET V2 ARCHITECTURE & CLOUD FAILOVER", (241, 245, 249), scale=2)
+    status_txt = "STATUS: OFFLINE" if is_offline else "STATUS: LIVE"
+    status_col = (248, 113, 113) if is_offline else (52, 211, 153)
+    c.draw_text(width - c.text_width(status_txt, 2) - 18, 15, status_txt, status_col, scale=2)
 
     def draw_node(x: int, y: int, w: int, h: int, accent: tuple[int, int, int], t1: str, t2: str, t3: str) -> None:
         c.fill_rect(x, y, w, h, (15, 23, 42))
@@ -402,13 +412,19 @@ def render_pipeline_diagram_png(snapshot: dict, pcts: dict[str, object], width: 
 
     # Bottom Row: Always-On Failover Telemetry (3 wider boxes)
     y_bot, bw, bh = 152, 222, 66
-    draw_node(18, y_bot, bw, bh, (56, 189, 248), "LAPTOP AWAKE (WIN)",
-              "10M HEARTBEAT + 30M SMTP", f"TOKEN GOAL: {pcts.get('token_milestone_pct')}%")
+    if is_offline:
+        age_lbl = f"LAST SEEN: {int(round(age_min))}M AGO" if age_min is not None else "NO RECENT PING"
+        draw_node(18, y_bot, bw, bh, (100, 116, 139), "LAPTOP SHUT DOWN",
+                  age_lbl, f"LAST TOKEN GOAL: {pcts.get('token_milestone_pct')}%")
+    else:
+        draw_node(18, y_bot, bw, bh, (56, 189, 248), "LAPTOP AWAKE (WIN)",
+                  "5M HEARTBEAT + 30M SMTP", f"TOKEN GOAL: {pcts.get('token_milestone_pct')}%")
     draw_arrow_r(242, y_bot + bh // 2, 266, (56, 189, 248))
     draw_node(268, y_bot, bw, bh, (148, 163, 184), "SECRET GITHUB GIST",
-              "REAL-TIME TELEMETRY SYNC", "SHARED STATE + DEDUP LOCK")
+              "REAL-TIME TELEMETRY SYNC", "SHARED STATE + CHARTS")
     draw_arrow_r(492, y_bot + bh // 2, 516, (248, 113, 113))
-    draw_node(518, y_bot, bw, bh, (248, 113, 113), "LAPTOP CLOSED (CLOUD)",
-              "GITHUB ACTIONS FAILOVER", "SENDS OFFLINE + LAST STEP")
+    cloud_title = "ACTIVE CLOUD SENDER" if is_offline else "LAPTOP CLOSED (CLOUD)"
+    draw_node(518, y_bot, bw, bh, (248, 113, 113), cloud_title,
+              "GITHUB ACTIONS FAILOVER", "SENDS CHARTS + LAST STEP")
 
     return c.to_png()

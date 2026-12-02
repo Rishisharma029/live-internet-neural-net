@@ -23,13 +23,13 @@ echo [WebNet Email Reporter] Could not locate pythonw.exe or python.exe on PATH.
 exit /b 1
 
 :found_py
-schtasks /create /f /tn "WebNetEmailReporter" /sc minute /mo 10 /tr "\"%PYW%\" \"%~dp0email_reporter.py\" --tick"
+schtasks /create /f /tn "WebNetEmailReporter" /sc minute /mo 5 /tr "\"%PYW%\" \"%~dp0email_reporter.py\" --tick"
 if %ERRORLEVEL% NEQ 0 (
     echo [WebNet Email Reporter] Failed to register Windows Task Scheduler job.
     exit /b 1
 )
 powershell -NoProfile -Command "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5); Set-ScheduledTask -TaskName 'WebNetEmailReporter' -Settings $s | Out-Null" >nul 2>&1
 
-echo [WebNet Email Reporter] Scheduled Windows task "WebNetEmailReporter" every 10 minutes (--tick heartbeat + 30-min email).
+echo [WebNet Email Reporter] Scheduled Windows task "WebNetEmailReporter" every 5 minutes (--tick heartbeat + 30-min email).
 python.exe "%~dp0email_reporter.py" --tick
 exit /b %ERRORLEVEL%

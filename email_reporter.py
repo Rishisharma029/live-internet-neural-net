@@ -525,13 +525,19 @@ def _render_source_bars(by_source: list[dict], total_docs: int) -> str:
               "<table style='width:100%;border-collapse:collapse;font-size:12.5px;margin-bottom:18px;'><tbody>", 1)
 
 
-def render_inline_images(snapshot: dict) -> dict[str, bytes]:
+def render_inline_images(
+    snapshot: dict,
+    is_offline: bool = False,
+    age_min: float | None = None,
+) -> dict[str, bytes]:
     """Render genuine dark-theme observatory PNG charts/diagrams for inline email embedding."""
     if not snapshot.get("state"):
         return {}
     pcts = compute_training_percentages(snapshot)
     return {
-        "pipeline_diagram": png_charts.render_pipeline_diagram_png(snapshot, pcts),
+        "pipeline_diagram": png_charts.render_pipeline_diagram_png(
+            snapshot, pcts, is_offline=is_offline, age_min=age_min
+        ),
         "loss_chart": png_charts.render_loss_chart_png(snapshot),
         "domain_chart": png_charts.render_domain_bars_png(snapshot),
     }
@@ -1281,12 +1287,15 @@ def run_cloud_check(dry_run: bool = False, force: bool = False) -> int:
         return 0
 
     snap_for_imgs = gist_state.get("snapshot") or {}
+    last_hb_ts = float(gist_state.get("last_heartbeat_utc") or 0.0)
+    age_min = (now_ts - last_hb_ts) / 60.0 if last_hb_ts > 0 else 9999.0
+    is_offline = (not snap_for_imgs.get("online")) or (age_min >= HEARTBEAT_STALE_SEC / 60.0)
     send_smtp_email(
         smtp_settings,
         subject,
         text_body,
         html_body,
-        inline_images=render_inline_images(snap_for_imgs),
+        inline_images=render_inline_images(snap_for_imgs, is_offline=is_offline, age_min=age_min),
     )
     updated = dict(gist_state)
     updated["last_email_utc"] = now_ts
