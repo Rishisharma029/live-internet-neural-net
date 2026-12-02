@@ -590,6 +590,7 @@ class WebDocument:
     content_hash:  str   = ""
     shingles:      frozenset[str] = field(default_factory=frozenset, repr=False)
     times_sampled: int   = 0
+    is_val_only:   bool  = False
 
     def summary(self) -> dict:
         return {
@@ -604,6 +605,7 @@ class WebDocument:
             "quality":       self.quality,
             "q_detail":      self.q_detail,
             "has_val":       self.val_tokens is not None,
+            "is_val_only":   self.is_val_only,
             "preview":       self.text[:200],
         }
 
@@ -652,8 +654,13 @@ class WebCorpus:
         norm_url = _normalize_url(url)
         digest, shingles = _text_fingerprint(text)
         domain = urlparse(url).netloc or source
-        # Non-overlapping held-out validation slice (supports variable-length RoPE eval up to CTX)
-        if len(ids) >= 700:
+        # Strict validation isolation: ~1 in 7 long docs goes 100% to held-out validation only,
+        # while remaining long docs use a non-overlapping tail slice so every domain is covered.
+        is_val_only = len(ids) >= 700 and (int(digest[:8], 16) % 7 == 0)
+        if is_val_only:
+            train_tokens = torch.empty(0, dtype=torch.long)
+            val_tokens   = torch.tensor(ids, dtype=torch.long)
+        elif len(ids) >= 700:
             val_len      = max(136, min(InternetNetV2.CTX + 8, int(len(ids) * 0.16)))
             split_at     = len(ids) - val_len
             train_tokens = torch.tensor(ids[:split_at], dtype=torch.long)
@@ -683,6 +690,7 @@ class WebCorpus:
                 text=text, tokens=train_tokens, val_tokens=val_tokens,
                 fetched_at=time.time(), quality=q, q_detail=qb,
                 content_hash=digest, shingles=shingles,
+                is_val_only=is_val_only,
             )
             self.next_id += 1
             self.docs.append(doc)
@@ -715,7 +723,10 @@ class WebCorpus:
         with self.lock:
             if not self.docs:
                 return None
-            docs_list = list(self.docs)
+            # Keep validation-only documents completely isolated from training batches
+            docs_list = [d for d in self.docs if not d.is_val_only and len(d.tokens) > 0]
+            if not docs_list:
+                return None
 
         xs: list[torch.Tensor] = []
         ys: list[torch.Tensor] = []
@@ -896,6 +907,7 @@ class WebCorpus:
                         "fetched_at": d.fetched_at, "quality": d.quality,
                         "q_detail": d.q_detail,
                         "times_sampled": d.times_sampled,
+                        "is_val_only": d.is_val_only,
                     }
                     for d in self.docs
                 ],
@@ -921,7 +933,12 @@ class WebCorpus:
                 ids = encode(text)
                 if len(ids) < 120:
                     continue
-                if len(ids) >= 700:
+                digest, shingles = _text_fingerprint(text)
+                is_val_only = bool(raw.get("is_val_only", False)) and len(ids) >= 700
+                if is_val_only:
+                    tr = torch.empty(0, dtype=torch.long)
+                    vl = torch.tensor(ids, dtype=torch.long)
+                elif len(ids) >= 700:
                     val_len  = max(136, min(InternetNetV2.CTX + 8, int(len(ids) * 0.16)))
                     split_at = len(ids) - val_len
                     tr = torch.tensor(ids[:split_at], dtype=torch.long)
@@ -929,7 +946,6 @@ class WebCorpus:
                 else:
                     tr = torch.tensor(ids, dtype=torch.long)
                     vl = None
-                digest, shingles = _text_fingerprint(text)
                 if digest not in self._seen_hashes:
                     self._hash_order.append(digest)
                     self._seen_hashes.add(digest)
@@ -941,6 +957,7 @@ class WebCorpus:
                     quality=float(raw.get("quality", 0.5)), q_detail=qb,
                     content_hash=digest, shingles=shingles,
                     times_sampled=int(raw.get("times_sampled", 0)),
+                    is_val_only=is_val_only,
                 ))
 
 
@@ -1673,14 +1690,16 @@ class LiveTrainerV2:
             "rejected_quality": self.corpus.rejected_quality,
             "rejected_dup":     self.corpus.rejected_dup,
             "active_docs":      len(self.corpus.docs),
-            "queue_size":       sum(
-                len(getattr(cr, a, [])) for a in ("priority_targets", "discovered_urls")
+            "queue_size":       (
+                sum(len(getattr(cr, a, [])) for a in ("priority_targets", "discovered_urls"))
+                + len(getattr(getattr(cr, "robots", None), "frontier", []))
             ),
             "docs":             self.corpus.snapshot_docs(20),
             "events":           list(getattr(cr, "events", []))[:18],
             "source_counts":    getattr(cr, "source_counts", {}),
             "enabled_sources":  sorted(getattr(cr, "enabled_sources", [])),
             "source_health":    getattr(cr, "source_health", {}),
+            "robots_stats":     cr.robots_stats() if hasattr(cr, "robots_stats") else {},
         }
 
         ema_display = self.ema_loss if self.ema_loss is not None else cur_loss

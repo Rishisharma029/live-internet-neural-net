@@ -174,6 +174,7 @@ def _empty_telemetry() -> dict:
             "source_counts": crawler.source_counts,
             "enabled_sources": sorted(crawler.enabled_sources),
             "source_health": crawler.source_health,
+            "robots_stats": crawler.robots_stats(),
         },
         "snapshots": list(trainer.snapshots)[:15],
     }
@@ -195,6 +196,7 @@ async def _broadcast_loop() -> None:
                 cr = payload.get("crawler", {})
                 l_state = lora_engine.state_summary()
                 a_stats = _get_archive_stats()
+                r_stats = crawler.robots_stats()
                 sig = (
                     payload.get("seq", 0),
                     trainer.running,
@@ -209,6 +211,9 @@ async def _broadcast_loop() -> None:
                     l_state.get("step"),
                     l_state.get("auto_train"),
                     a_stats.get("total_docs", 0),
+                    r_stats.get("robots_allowed", 0),
+                    r_stats.get("robots_blocked", 0),
+                    r_stats.get("sitemaps_parsed", 0),
                 )
                 if sig != last_sig:
                     last_sig = sig
@@ -224,6 +229,7 @@ async def _broadcast_loop() -> None:
                     if isinstance(payload.get("crawler"), dict):
                         payload["crawler"]["enabled_sources"] = sorted(crawler.enabled_sources)
                         payload["crawler"]["source_health"] = crawler.source_health
+                        payload["crawler"]["robots_stats"] = crawler.robots_stats()
                     dead: list[WebSocket] = []
                     for ws in list(clients):
                         try:
@@ -314,6 +320,9 @@ async def control(req: ControlRequest):
             crawl_wake.set()
     elif act == "fetch_now":
         crawl_wake.set()
+    elif act == "reset_crawl_run":
+        crawler.reset_run_counter()
+        crawl_wake.set()
     st = _current_telemetry()
     st["lr_scale"] = round(trainer.lr_scale, 2)
     st["lr"] = round(trainer.lr, 7)
@@ -397,6 +406,25 @@ async def complete_endpoint(req: CompleteRequest):
     if use_lora and lora_engine.status == "ready":
         return await asyncio.to_thread(lora_engine.smart_complete, req.prefix)
     return await asyncio.to_thread(fast_complete, trainer, req.prefix, req.max_chars, req.greedy)
+
+
+@app.get("/api/crawler/robots")
+async def robots_crawler_endpoint():
+    r = crawler.robots
+    now = __import__("time").time()
+    cached = [
+        {
+            "origin": k,
+            "status": v.status,
+            "allow_all": v.allow_all,
+            "disallow_all": v.disallow_all,
+            "crawl_delay": v.crawl_delay,
+            "sitemaps": v.sitemaps,
+            "age_sec": int(now - v.fetched_at),
+        }
+        for k, v in list(r.robots_cache.items())[-25:]
+    ]
+    return {"stats": crawler.robots_stats(), "robots_cache": cached}
 
 
 @app.post("/api/crawl")

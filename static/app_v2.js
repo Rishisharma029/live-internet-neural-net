@@ -317,8 +317,8 @@
       state.lastStep = tel.step;
       state.stepAnimStart = performance.now();
       state.stepAnimDur = tel.step_ms
-        ? Math.max(110, Math.min(350, tel.step_ms * 1.4))
-        : 180;
+        ? Math.max(180, Math.min(2600, tel.step_ms * 0.92))
+        : 240;
     }
 
     // Header & status dot
@@ -451,6 +451,15 @@
       $('hygieneMeta').innerHTML =
         `<span class="mono-sm">Corpus: ${cr.active_docs || (cr.docs || []).length}/120</span>` +
         `<span class="mono-sm">Filtered: ${cr.rejected_quality || 0} qual · ${cr.rejected_dup || 0} dup</span>`;
+    }
+
+    if ($('robotsMeta')) {
+      const rs = cr.robots_stats || {};
+      const pausedCnt = Array.isArray(rs.paused_domains) ? rs.paused_domains.length : 0;
+      const pauseTag = pausedCnt > 0 ? ` · ${pausedCnt} paused` : '';
+      $('robotsMeta').innerHTML =
+        `<span class="mono-sm">robots.txt: ${rs.robots_allowed || 0} ok · ${rs.robots_blocked || 0} skip · ${rs.sitemaps_parsed || 0} map</span>` +
+        `<span class="mono-sm">${rs.domain_delay_sec || 12}s/dom · d≤${rs.max_depth ?? 2} · ${rs.pages_in_run || 0}/${rs.max_pages_per_run || 500}${pauseTag}</span>`;
     }
 
     const ev0 = cr.events && cr.events[0];
@@ -620,13 +629,18 @@
       return { phase: 'paused', fwdFrontier: -1, bwdFrontier: -1 };
     }
 
-    // Live/Max mode: smoothly sweep actual step's forward -> loss -> backward -> update across the true step duration
+    // Live/Max mode: sweep actual step's forward -> loss -> backward -> update across normalized durations
     const p = Math.min(1, Math.max(0, (now - state.stepAnimStart) / Math.max(1, state.stepAnimDur)));
     const pms = tel.phase_ms || {};
     const totalMs = (pms.forward || 0) + (pms.loss || 0) + (pms.backward || 0) + (pms.update || 0);
-    const fEnd = totalMs > 0 ? Math.max(0.28, (pms.forward / totalMs)) : 0.36;
-    const lEnd = fEnd + (totalMs > 0 ? Math.max(0.08, (pms.loss / totalMs)) : 0.12);
-    const bEnd = lEnd + (totalMs > 0 ? Math.max(0.28, (pms.backward / totalMs)) : 0.38);
+    const fw = Math.max(0.22, totalMs > 0 ? (pms.forward || 0) / totalMs : 0.32);
+    const lw = Math.max(0.08, totalMs > 0 ? (pms.loss || 0) / totalMs : 0.10);
+    const bw = Math.max(0.28, totalMs > 0 ? (pms.backward || 0) / totalMs : 0.38);
+    const uw = Math.max(0.18, totalMs > 0 ? (pms.update || 0) / totalMs : 0.20);
+    const wSum = fw + lw + bw + uw;
+    const fEnd = fw / wSum;
+    const lEnd = (fw + lw) / wSum;
+    const bEnd = (fw + lw + bw) / wSum;
 
     let phase = 'update';
     let fwdFrontier = -1;

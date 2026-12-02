@@ -28,8 +28,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 from brain_v2 import WebCorpus, WebDocument, clean_text, quality_score
-
-UA = "WebNetLiveTrainer/2.0 (mailto:webnet-local@example.org) python-httpx"
+from robots_crawler import RobotsWebCrawler, USER_AGENT as UA, is_safe_public_url
 
 # Top ML/AI GitHub repos whose READMEs contain high-quality technical English
 ML_REPOS = [
@@ -71,22 +70,7 @@ NEWS_RSS = [
 
 
 def _is_safe(url: str) -> bool:
-    try:
-        p = urlparse(url)
-    except Exception:
-        return False
-    if p.scheme not in ("http", "https") or not p.netloc:
-        return False
-    host = (p.hostname or "").lower()
-    if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
-        return False
-    try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-            return False
-    except ValueError:
-        pass
-    return True
+    return is_safe_public_url(url)
 
 
 def _strip_html(raw: str) -> str:
@@ -117,25 +101,26 @@ class CuratedCrawler:
     """
 
     SOURCE_WEIGHTS = {
-        "arxiv":         2.5,   # ML/science density
-        "wikipedia":     2.2,   # encyclopedic full text
-        "openalex":      2.0,   # research abstracts
-        "stackexchange": 1.8,   # technical Q&A
-        "europepmc":     1.6,   # peer-reviewed science papers
-        "github":        1.3,   # ML README docs
-        "gutenberg":     1.4,   # classic English literature
-        "news":          1.2,   # real-time tech/science news
+        "web":           2.6,   # robots.txt-compliant open web + public sitemaps + live articles
+        "arxiv":         2.5,   # ML/science density (latest papers first)
+        "wikipedia":     2.0,   # encyclopedic full text
+        "openalex":      2.0,   # research abstracts (latest + high-cited)
+        "stackexchange": 1.6,   # technical Q&A
+        "europepmc":     1.5,   # peer-reviewed science papers
+        "github":        1.2,   # ML README docs
+        "gutenberg":     1.2,   # classic English literature
+        "news":          1.4,   # real-time tech/science news
     }
 
     def __init__(self, corpus: WebCorpus) -> None:
         self.corpus         = corpus
         self.auto_crawl     = True
-        self.source_mode    = "curated"
+        self.source_mode    = "curated+robots"
         self.priority_targets: deque[tuple[str, str]] = deque(maxlen=80)
         self.discovered_urls: deque[str]              = deque(maxlen=60)
 
         self.events: deque[dict]       = deque(maxlen=50)
-        self.current_status            = "Starting curated crawl"
+        self.current_status            = "Starting robots.txt + curated crawl"
         self.source_counts: dict[str, int] = {k: 0 for k in self.SOURCE_WEIGHTS}
         self.enabled_sources: set[str]     = set(self.SOURCE_WEIGHTS.keys())
         self.source_health: dict[str, dict] = {
@@ -144,6 +129,11 @@ class CuratedCrawler:
         }
 
         self._client: httpx.AsyncClient | None = None
+        self.robots = RobotsWebCrawler(
+            log_fn=self._log,
+            ingest_fn=self._ingest,
+            is_visited_fn=lambda u: u in self.corpus.visited_urls,
+        )
 
         # State per source
         self._wiki_titles: deque[str] = deque(maxlen=120)
@@ -157,6 +147,16 @@ class CuratedCrawler:
     # ------------------------------------------------------------------
     # Public interface (matches AutonomousWebCrawler)
     # ------------------------------------------------------------------
+
+    def robots_stats(self) -> dict:
+        return self.robots.stats()
+
+    def reset_run_counter(self) -> None:
+        self.robots.reset_run()
+
+    async def _fetch_web(self, client: httpx.AsyncClient) -> list[WebDocument]:
+        docs = await self.robots.fetch_next(client)
+        return docs or []
 
     def toggle_source(self, source: str, enabled: bool | None = None) -> list[str]:
         if source not in self.SOURCE_WEIGHTS:
@@ -392,21 +392,22 @@ class CuratedCrawler:
     async def _fetch_arxiv(self, client: httpx.AsyncClient) -> list[WebDocument]:
         cats  = random.sample(ARXIV_CATS, min(3, len(ARXIV_CATS)))
         query = " OR ".join(f"cat:{c}" for c in cats)
-        start = random.randint(0, 1500)
-        self._log("Fetching", f"arXiv: {', '.join(cats)}")
+        # Prioritize newest submitted papers (start=0) 75% of the time for real-time knowledge
+        start = 0 if random.random() < 0.75 else random.randint(10, 400)
+        self._log("Fetching", f"arXiv latest: {', '.join(cats)}")
 
         res = await client.get(
             "https://export.arxiv.org/api/query",
             params={
                 "search_query": query,
                 "start":        start,
-                "max_results":  10,
+                "max_results":  12,
                 "sortBy":       "submittedDate",
                 "sortOrder":    "descending",
             },
         )
         res.raise_for_status()
-        return self._parse_arxiv_atom(res.text, shuffle=True, limit=5)
+        return self._parse_arxiv_atom(res.text, shuffle=(start > 0), limit=5)
 
     async def _fetch_arxiv_topic(self, client: httpx.AsyncClient, query: str) -> list[WebDocument]:
         clean_q = re.sub(r"[^\w\s-]", " ", query).strip()
@@ -606,15 +607,17 @@ class CuratedCrawler:
             "C185592680",  # Chemistry
         ]
         concept = random.choice(concept_ids)
-        page    = random.randint(1, 80)
-        self._log("Fetching", f"OpenAlex papers (concept {concept})")
+        use_latest = random.random() < 0.65
+        sort_mode = "publication_date:desc" if use_latest else "cited_by_count:desc"
+        page    = random.randint(1, 5) if use_latest else random.randint(1, 50)
+        self._log("Fetching", f"OpenAlex {'latest' if use_latest else 'top'} papers ({concept})")
 
         try:
             res = await client.get(
                 "https://api.openalex.org/works",
                 params={
                     "filter":   f"concepts.id:{concept},is_oa:true",
-                    "sort":     "cited_by_count:desc",
+                    "sort":     sort_mode,
                     "per-page": 10,
                     "page":     page,
                     "mailto":   "webnet@localhost",
@@ -707,39 +710,37 @@ class CuratedCrawler:
             res.raise_for_status()
             root  = ET.fromstring(res.text)
             items = root.findall(".//item")
-            random.shuffle(items)
+            # Keep newest items first (RSS feeds are ordered newest-first)
             results: list[WebDocument] = []
-            for item in items[:6]:
+            for item in items[:8]:
                 link_el = item.find("link")
                 title_el= item.find("title")
                 desc_el = item.find("description")
                 if link_el is None or title_el is None:
                     continue
-                link  = link_el.text or ""
-                title = title_el.text or ""
+                link  = (link_el.text or "").strip()
+                title = (title_el.text or "").strip()
                 desc  = _strip_html(desc_el.text or "") if desc_el is not None else ""
                 if not link or not _is_safe(link) or link in self.corpus.visited_urls:
                     continue
-                # Fetch full article
+                # Respect robots.txt and domain rate limit before fetching full article HTML
+                body = desc
                 try:
-                    art = await client.get(link, timeout=10)
-                    if "text/html" in art.headers.get("content-type", ""):
-                        from bs4 import BeautifulSoup
-                        soup = BeautifulSoup(art.text, "html.parser")
-                        for tag in soup(["script", "style", "nav", "footer", "aside"]):
-                            tag.decompose()
-                        paras = [p.get_text(" ", strip=True) for p in soup.find_all("p")]
-                        body  = "\n".join(p for p in paras if len(p) > 40)
-                        if len(body) < 300:
-                            body = desc
-                    else:
-                        body = desc
+                    allowed, _, wait_sec = await self.robots.check_allowed(client, link)
+                    if allowed and wait_sec == 0.0:
+                        doc = await self.robots.fetch_url(client, link, source="news", depth=0, allow_short_wait=False)
+                        if doc:
+                            results.append(doc)
+                            if len(results) >= 2:
+                                break
+                            continue
                 except Exception:
                     body = desc
-                full_text = f"{title}\n\n{body}"
-                doc = self._ingest(link, title, "news", full_text)
-                if doc:
-                    results.append(doc)
+                if len(body) >= 300:
+                    full_text = f"{title}\n\n{body}"
+                    doc = self._ingest(link, title, "news", full_text)
+                    if doc:
+                        results.append(doc)
                 if len(results) >= 2:
                     break
             return results
@@ -748,40 +749,12 @@ class CuratedCrawler:
             return []
 
     # ------------------------------------------------------------------
-    # Generic HTML fetcher (for user-submitted URLs)
+    # Generic HTML fetcher (robots.txt enforced, for user-submitted URLs)
     # ------------------------------------------------------------------
 
     async def _fetch_html(
         self, client: httpx.AsyncClient, url: str, source: str = "web"
     ) -> WebDocument | None:
-        if not _is_safe(url) or url in self.corpus.visited_urls:
-            return None
-        self._log("Crawling", url, url=url)
-        try:
-            res   = await client.get(url, timeout=12)
-            ctype = res.headers.get("content-type", "").lower()
-            if res.status_code >= 400:
-                return None
-            if "text/plain" in ctype:
-                return self._ingest(url, urlparse(url).netloc, source, res.text)
-            if "text/html" not in ctype:
-                return None
-            from bs4 import BeautifulSoup
-            soup = BeautifulSoup(res.text, "html.parser")
-            for tag in soup(["script", "style", "noscript", "svg", "nav", "footer", "aside"]):
-                tag.decompose()
-            title  = (soup.title.string.strip() if soup.title and soup.title.string else "") or url
-            chunks = [el.get_text(" ", strip=True) for el in soup.find_all(["h1", "h2", "p", "li"])]
-            body   = "\n".join(c for c in chunks if len(c) > 30)
-            if len(body) < 300:
-                body = soup.get_text("\n", strip=True)
-            # Collect outbound links
-            for a in soup.find_all("a", href=True):
-                nxt = urljoin(url, a["href"]).split("#")[0]
-                if _is_safe(nxt) and nxt not in self.corpus.visited_urls:
-                    if not nxt.endswith((".pdf", ".zip", ".png", ".jpg", ".css", ".js")):
-                        self.discovered_urls.append(nxt)
-            return self._ingest(url, title, source, body)
-        except Exception as exc:
-            self._log("Error", f"HTML fetch {url}: {exc}", ok=False)
-            return None
+        return await self.robots.fetch_url(
+            client, url, source=source, depth=0, allow_short_wait=True
+        )

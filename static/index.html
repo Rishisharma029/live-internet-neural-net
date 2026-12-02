@@ -5,7 +5,7 @@
 <title>WebNet v2 — Live Self-Training Neural Network</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/style_v2.css?v=11">
+<link rel="stylesheet" href="/static/style_v2.css?v=12">
 </head>
 <body>
 <div class="shell">
@@ -192,6 +192,11 @@
         <div class="hygiene-row" id="hygieneMeta">
           <span class="mono-sm">Corpus: 0 active</span>
           <span class="mono-sm">Filtered: 0 qual · 0 dup</span>
+        </div>
+
+        <div class="hygiene-row" id="robotsMeta" title="RFC 9309 robots.txt enforcement, domain delay, crawl depth, and per-run cap">
+          <span class="mono-sm">robots.txt: 0 ok · 0 skip · 0 map</span>
+          <span class="mono-sm">12s/dom · d≤2 · 0/500</span>
         </div>
 
         <div class="source-dist" id="sourceDist" title="Click a source to toggle it in the crawl schedule"></div>
@@ -389,6 +394,7 @@
           <input id="archSearchInput" class="inp" placeholder="Search full permanent archive or topic (e.g. transformer, pytorch)..." autocomplete="off">
           <select id="archSourceSel" class="inp inp-sel">
             <option value="">All sources</option>
+            <option value="web">web (robots.txt)</option>
             <option value="arxiv">arxiv</option>
             <option value="openalex">openalex</option>
             <option value="europepmc">europepmc</option>
@@ -397,6 +403,7 @@
             <option value="github">github</option>
             <option value="gutenberg">gutenberg</option>
             <option value="news">news</option>
+            <option value="user-url">user-url</option>
             <option value="local">local</option>
           </select>
           <button type="submit" class="btn btn-sm">Search</button>
@@ -469,6 +476,6 @@ Standard attention layers aggregate information from previous context positions 
     </div>
   </main>
 </div>
-<script src="/static/app_v2.js?v=11"></script>
+<script src="/static/app_v2.js?v=13"></script>
 </body>
 </html>
