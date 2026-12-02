@@ -680,6 +680,12 @@ def run_tick(dry_run: bool = False) -> int:
     if gist_id and gh_token and not dry_run:
         try:
             write_gist_state(gist_id, gh_token, state_doc)
+            log.info(
+                "Tick synced heartbeat (online=%s, step=%s, email_age=%.1fm)",
+                snapshot.get("online"),
+                (snapshot.get("state") or {}).get("step"),
+                (now_ts - last_email_ts) / 60.0 if last_email_ts else -1.0,
+            )
         except Exception as exc:
             log.warning("Tick failed to update Gist: %s", exc)
             return 1
