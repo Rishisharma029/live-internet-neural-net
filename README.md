@@ -5,10 +5,10 @@
 [![Python 3.14+](https://img.shields.io/badge/Python-3.14+-3776ab?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![PyTorch CPU](https://img.shields.io/badge/PyTorch-2.13%2Bcpu-ee4c2c?style=flat-square&logo=pytorch&logoColor=white)](https://pytorch.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-WebSocket%20%2B%20REST-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
-[![Pytest](https://img.shields.io/badge/Tests-17%20Passing-4cc38a?style=flat-square)](#testing--verification)
+[![Pytest](https://img.shields.io/badge/Tests-19%20Passing-4cc38a?style=flat-square)](#testing--verification)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](./LICENSE)
 
-**WebNet v2** continuously ingests quality-scored, deduplicated documents from **8 curated knowledge APIs** and an **RFC 9309 `robots.txt`-compliant open-web crawler** seeded across **50 public URLs** (plus live Hacker News discovery and optional local text/code directories). It trains a **10-block / 21-hidden-layer causal Transformer (`96d · 4h · 10L · ctx768`, 1,117,344 parameters)** in real time on CPU, broadcasts live mechanistic interpretability telemetry (`23`-column network graph, `40` attention heads, Logit Lens depth predictions, and `2D SVD` embeddings) over WebSockets (`http://localhost:8000`), evaluates continuously against a **locked 16-passage unseen benchmark**, and runs autonomously 24/7 with Windows Task Scheduler + GitHub Actions cloud offline reporting.
+**WebNet v2** continuously ingests quality-scored, deduplicated documents from **8 curated knowledge APIs** and an **RFC 9309 `robots.txt`-compliant open-web crawler** seeded across **200 public URLs** (plus live Hacker News discovery and optional local text/code directories). It trains a **10-block / 21-hidden-layer causal Transformer (`96d · 4h · 10L · ctx768`, 1,117,344 parameters)** in real time on CPU, broadcasts live mechanistic interpretability telemetry (`23`-column network graph, `40` attention heads, Logit Lens depth predictions, and `2D SVD` embeddings) over WebSockets (`http://localhost:8000`), evaluates continuously against a **locked 16-passage unseen benchmark**, and runs autonomously 24/7 with Windows Task Scheduler + GitHub Actions cloud offline reporting.
 
 ---
 
@@ -60,7 +60,7 @@ flowchart LR
     subgraph Sources["Live Knowledge Sources (curated+robots)"]
         direction TB
         C1["8 Curated APIs: arXiv, OpenAlex, Europe PMC, Wikipedia, StackExchange, GitHub, Gutenberg, News"]
-        C2["WebNetBot/2.0 Open-Web Crawler (50 Seed URLs, 44 Origins, Robots Sitemaps, HN Live)"]
+        C2["WebNetBot/2.0 Open-Web Crawler (200 Seed URLs, 44 Origins, Robots Sitemaps, HN Live)"]
         C3["Safe Local Files Indexer (utility_suite.py)"]
     end
 
@@ -148,7 +148,7 @@ All open-web acquisition passes through [`robots_crawler.py`](./robots_crawler.p
 
 ```mermaid
 flowchart TD
-    Q["50 Public Seed URLs + 44 Origins + Sitemaps + Live HN + User URLs"] --> S{"is_safe_public_url() & DNS Check"}
+    Q["200 Public Seed URLs + 44 Origins + Sitemaps + Live HN + User URLs"] --> S{"is_safe_public_url() & DNS Check"}
     S -- "Private/Loopback/Metadata IP or Unsafe Ext" --> R1["Block (SSRF Safe Reject)"]
     S -- "Public IP + Safe Scheme" --> RB["Fetch & Cache /robots.txt (256 KB max, 1h TTL, RFC 9309)"]
     RB -- "Disallow / Crawl-delay > 90s" --> R2["Respect Disallow / Skip Domain"]
@@ -219,7 +219,7 @@ flowchart TD
 | File / Path | Purpose |
 |---|---|
 | [`brain_v2.py`](./brain_v2.py) | `InternetNetV2` (`96d·4h·10L·ctx768`), RoPE + KV cache, Logit Lens, SVD PCA, decoupled AdamW, async EMA eval, `WebCorpus` |
-| [`robots_crawler.py`](./robots_crawler.py) | `WebNetBot/2.0` RFC 9309 `robots.txt` + sitemap crawler, SSRF/XXE/gzip-bomb/redirect protections, `50` `PUBLIC_SEED_URLS` |
+| [`robots_crawler.py`](./robots_crawler.py) | `WebNetBot/2.0` RFC 9309 `robots.txt` + sitemap crawler, SSRF/XXE/gzip-bomb/redirect protections, `200` `PUBLIC_SEED_URLS` |
 | [`curated.py`](./curated.py) | `CuratedCrawler` cycling 8 curated public APIs + open-web crawler with source health/cooldowns & domain boost weights |
 | [`archive_db.py`](./archive_db.py) | SQLite WAL + FTS5 archive, hybrid TF-IDF search, attribution (`published_at`, `license`, `content_hash`), source removal & blocklist |
 | [`benchmark_eval.py`](./benchmark_eval.py) | `FixedBenchmarkSuite` (`16` unseen passages across 4 domains), exclusion hashes, per-domain metrics & regression alert |
@@ -291,7 +291,7 @@ Run the automated test suite covering SSRF/redirect/XXE/gzip-bomb defenses, RFC 
 ```bash
 python -m pytest -v
 ```
-Latest verified run: **`17 passed`**.
+Latest verified run: **`19 passed`**.
 
 Run static checks:
 ```bash

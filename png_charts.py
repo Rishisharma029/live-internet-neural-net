@@ -326,7 +326,14 @@ def render_domain_bars_png(snapshot: dict, width: int = 760, height: int = 240) 
 
     bar_x = 175
     bar_max_w = 435
-    row_y = 74
+    row_y = 72
+    for pct_tick in (0, 25, 50, 75, 100):
+        tx = bar_x + int(bar_max_w * pct_tick / 100.0)
+        for yy in range(row_y - 4, row_y + 158, 6):
+            c.fill_rect(tx, yy, 1, 3, (30, 41, 59))
+        tlbl = f"{pct_tick}%"
+        c.draw_text(tx - c.text_width(tlbl, 1) // 2, row_y + 160, tlbl, (148, 163, 184), scale=1)
+
     for dom in domains[:4]:
         name = str(dom.get("domain") or "Domain")[:14]
         acc = max(0.0, min(100.0, float(dom.get("acc") or 0.0)))
@@ -388,10 +395,11 @@ def render_pipeline_diagram_png(
         c.draw_line(x1 - 5, y - 4, x1, y, col, 2.0)
         c.draw_line(x1 - 5, y + 4, x1, y, col, 2.0)
 
+    seed_n = int(st.get("seed_pool_count") or 200)
     # Top Row: Live Pipeline (4 boxes)
     y_top, nw, nh = 56, 162, 66
     draw_node(18, y_top, nw, nh, (56, 189, 248), "1. LIVE INGEST",
-              "8 APIS + 50 SEEDS", f"QUEUE: {int(rb.get('frontier_size') or 0)}")
+              f"8 APIS + {seed_n} SEEDS", f"QUEUE: {int(rb.get('frontier_size') or 0)}")
     draw_arrow_r(182, y_top + nh // 2, 204)
     draw_node(206, y_top, nw, nh, (52, 211, 153), "2. ROBOTS + SSRF",
               f"ALLOW: {int(rb.get('robots_allowed') or 0)}", f"SQLITE: {int(ar.get('total_docs') or 0)} DOCS")

@@ -127,6 +127,24 @@ def _fetch_json(url: str, timeout: float = 5.0) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _read_seed_pool_count() -> int:
+    rc_path = BASE_DIR / "robots_crawler.py"
+    if not rc_path.exists():
+        return 200
+    try:
+        text = rc_path.read_text(encoding="utf-8", errors="ignore")
+        start = text.find("PUBLIC_SEED_URLS = [")
+        end = text.find("\n]", start) if start != -1 else -1
+        if start != -1 and end != -1:
+            block = text[start:end]
+            urls = [ln for ln in block.splitlines() if "https://" in ln or "http://" in ln]
+            if urls:
+                return len(urls)
+    except Exception:
+        pass
+    return 200
+
+
 def _downsample_history(hist: list[dict], max_points: int = 60) -> list[dict]:
     if not hist:
         return []
@@ -176,6 +194,7 @@ def _trim_state_for_cloud(state: dict) -> dict:
     return {
         "arch": state.get("arch"),
         "param_count": state.get("param_count"),
+        "seed_pool_count": _read_seed_pool_count(),
         "running": state.get("running"),
         "speed_mode": state.get("speed_mode"),
         "step": state.get("step"),
@@ -386,6 +405,14 @@ def compute_training_percentages(snapshot: dict) -> dict[str, object]:
     max_pages_run = max(1.0, float(rb_stats.get("max_pages_per_run") or 1000.0))
     crawl_run_pct = _clamp_pct((pages_in_run / max_pages_run) * 100.0)
 
+    ema_acc_pct = round(_clamp_pct(float(st.get("ema_acc") or 0.0)), 1)
+    val_acc_pct = round(_clamp_pct(float((st.get("val_metrics") or {}).get("val_acc") or 0.0)), 1)
+    bench_acc_pct = round(_clamp_pct(float(latest_bm.get("bench_acc") or 0.0)), 1)
+    overall_mastery_pct = round(
+        (loss_reduction_pct + val_reduction_pct + ema_acc_pct + bench_acc_pct) / 4.0,
+        1,
+    )
+
     return {
         "initial_loss": init_loss,
         "tokens_seen": tokens_seen,
@@ -394,9 +421,10 @@ def compute_training_percentages(snapshot: dict) -> dict[str, object]:
         "loss_reduction_pct": round(loss_reduction_pct, 1),
         "val_reduction_pct": round(val_reduction_pct, 1),
         "bench_reduction_pct": round(bench_reduction_pct, 1),
-        "ema_acc_pct": round(_clamp_pct(float(st.get("ema_acc") or 0.0)), 1),
-        "val_acc_pct": round(_clamp_pct(float((st.get("val_metrics") or {}).get("val_acc") or 0.0)), 1),
-        "bench_acc_pct": round(_clamp_pct(float(latest_bm.get("bench_acc") or 0.0)), 1),
+        "ema_acc_pct": ema_acc_pct,
+        "val_acc_pct": val_acc_pct,
+        "bench_acc_pct": bench_acc_pct,
+        "overall_mastery_pct": overall_mastery_pct,
         "corpus_yield_pct": round(corpus_yield_pct, 1),
         "crawl_run_pct": round(crawl_run_pct, 1),
     }
@@ -453,9 +481,10 @@ def _render_visual_diagrams(snapshot: dict, pcts: dict[str, object]) -> str:
     frontier_n = _fmt_num(rb.get("frontier_size", 0))
     reg_msg = "Healthy" if not reg.get("active") else "Alert"
 
+    seed_n = int(st.get("seed_pool_count") or _read_seed_pool_count())
     pipeline_chart = (
         "<table style='width:100%;border-collapse:separate;border-spacing:0 6px;margin-bottom:14px;'><tr>"
-        + _flow_box("1. Live Feeds", "8 APIs + 50 Seeds", "#eff6ff", "#93c5fd", "#1d4ed8")
+        + _flow_box("1. Live Feeds", f"8 APIs + {seed_n} Seeds", "#eff6ff", "#93c5fd", "#1d4ed8")
         + _arrow_cell()
         + _flow_box("2. Robots & SSRF", f"Allow:{allowed_n} | Q:{frontier_n}", "#f0fdf4", "#86efac", "#15803d")
         + _arrow_cell()
@@ -478,7 +507,7 @@ def _render_visual_diagrams(snapshot: dict, pcts: dict[str, object]) -> str:
         + _arrow_cell()
         + _flow_box("Phase 4: AdamW", "Clip 1.25 + EMA", "#f8fafc", "#cbd5e1")
         + _arrow_cell()
-        + _flow_box("Cloud Failover", "Win 10m <-> GH Cloud", "#ecfeff", "#67e8f9", "#0e7490")
+        + _flow_box("Cloud Failover", "Win 5m <-> GH Cloud", "#ecfeff", "#67e8f9", "#0e7490")
         + "</tr></table>"
     )
 
@@ -706,6 +735,13 @@ def _render_online_sections(snapshot: dict) -> tuple[str, str, str]:
     )
 
     pct_rows = "".join([
+        _progress_bar_row(
+            "Overall Neural Mastery (0-100%)",
+            float(pcts["overall_mastery_pct"]),
+            f"Composite avg of Entropy Cut ({pcts['loss_reduction_pct']}% / "
+            f"{pcts['val_reduction_pct']}%) & Acc ({pcts['ema_acc_pct']}% / {pcts['bench_acc_pct']}%)",
+            "#0f172a",
+        ),
         _progress_bar_row(
             f"Token Milestone ({milestone_m}M)",
             float(pcts["token_milestone_pct"]),

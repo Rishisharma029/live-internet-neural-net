@@ -160,6 +160,8 @@ def test_compute_training_percentages_bounds():
     assert pcts["loss_reduction_pct"] == 67.3
     assert pcts["corpus_yield_pct"] == 60.0
     assert pcts["crawl_run_pct"] == 25.0
+    assert pcts["overall_mastery_pct"] == 60.0
+    assert er._read_seed_pool_count() >= 200
 
 
 def test_build_report_offline():
