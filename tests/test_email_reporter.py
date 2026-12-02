@@ -97,6 +97,31 @@ def test_build_report_online_escapes_and_formats():
     assert "Fixed &lt;ok&gt;" in html_body
     assert "Science &amp; AI" in html_body
     assert "4,970 docs" in text_body
+    assert "Neural Network Progress (100% Scale)" in html_body
+    assert "Live Architecture &amp; Training Flowcharts" in html_body
+    assert "Phase 1: Forward" in html_body
+    assert "88.9%" in html_body  # 88.9M / 100M token milestone
+
+
+def test_compute_training_percentages_bounds():
+    pcts = er.compute_training_percentages({
+        "state": {
+            "initial_loss": 4.585,
+            "ema_loss": 1.500,
+            "val_loss": 1.600,
+            "ema_acc": 58.0,
+            "tokens_seen": 125_000_000,
+            "val_metrics": {"val_acc": 55.0},
+            "crawler": {"total_pages": 300, "rejected_quality": 50, "rejected_dup": 150},
+        },
+        "benchmark": {"latest": {"bench_loss": 1.750, "bench_acc": 49.5}},
+        "robots": {"stats": {"pages_in_run": 250, "max_pages_per_run": 1000}},
+    })
+    assert pcts["milestone_tokens"] == 200_000_000
+    assert pcts["token_milestone_pct"] == 62.5
+    assert pcts["loss_reduction_pct"] == 67.3
+    assert pcts["corpus_yield_pct"] == 60.0
+    assert pcts["crawl_run_pct"] == 25.0
 
 
 def test_build_report_offline():
