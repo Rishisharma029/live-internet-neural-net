@@ -17,14 +17,15 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 import email.utils
-import gzip
 import ipaddress
 import random
 import re
+import socket
 import time
 from urllib.parse import urljoin, urlparse, urlunparse
 from urllib.robotparser import RobotFileParser
 import xml.etree.ElementTree as ET
+import zlib
 
 import httpx
 
@@ -42,7 +43,7 @@ MAX_PAGE_BYTES           = 1_500_000  # 1.5 MB max HTML/text download per page
 MAX_ROBOTS_BYTES         = 262_144    # 256 KB max robots.txt
 MAX_SITEMAP_BYTES        = 2_500_000  # 2.5 MB max sitemap XML
 MAX_CRAWL_DEPTH          = 2          # 0 = seed/sitemap, 1 = outbound link, 2 = max depth
-MAX_PAGES_PER_RUN        = 500        # Total open-web pages cap per crawl run
+MAX_PAGES_PER_RUN        = 1000       # Total open-web pages cap per crawl run
 
 ROBOTS_CACHE_TTL_SEC     = 3600.0
 HTTP_429_BASE_BACKOFF    = 180.0      # Pause domain >= 3 min on HTTP 429
@@ -63,7 +64,7 @@ SKIP_PATH_SUBSTRS = (
     "/cdn-cgi/", "/oauth", "/auth/",
 )
 
-# Public origins whose robots.txt exposes Sitemaps & live articles, plus tech/science hubs
+# Public origins across science, AI, docs, engineering, news, and literature (all robots.txt checked)
 PUBLIC_SEED_ORIGINS = [
     "https://news.mit.edu",
     "https://www.nasa.gov",
@@ -72,48 +73,162 @@ PUBLIC_SEED_ORIGINS = [
     "https://www.npr.org",
     "https://docs.python.org",
     "https://pytorch.org",
+    "https://numpy.org",
+    "https://scikit-learn.org",
+    "https://huggingface.co",
     "https://blog.cloudflare.com",
     "https://engineering.fb.com",
+    "https://netflixtechblog.com",
     "https://lwn.net",
     "https://dev.to",
+    "https://lobste.rs",
     "https://phys.org",
     "https://www.sciencedaily.com",
+    "https://www.quantamagazine.org",
+    "https://elifesciences.org",
+    "https://journals.plos.org",
+    "https://news.stanford.edu",
+    "https://news.berkeley.edu",
     "https://simonwillison.net",
+    "https://lilianweng.github.io",
+    "https://jalammar.github.io",
+    "https://colah.github.io",
+    "https://distill.pub",
+    "https://kubernetes.io",
+    "https://go.dev",
+    "https://doc.rust-lang.org",
+    "https://sqlite.org",
+    "https://fastapi.tiangolo.com",
+    "https://plato.stanford.edu",
+    "https://en.wikibooks.org",
+    "https://simple.wikipedia.org",
+    "https://standardebooks.org",
+    "https://www.gutenberg.org",
+    "https://www.smithsonianmag.com",
+    "https://www.eff.org",
 ]
 
 PUBLIC_SEED_URLS = [
+    # AI & Machine Learning Research
     "https://news.mit.edu/topic/artificial-intelligence2",
-    "https://www.nasa.gov/news/all-news/",
-    "https://docs.python.org/3/whatsnew/index.html",
     "https://pytorch.org/blog/",
+    "https://lilianweng.github.io/",
+    "https://jalammar.github.io/",
+    "https://colah.github.io/",
+    "https://distill.pub/",
+    "https://huggingface.co/blog",
+    "https://bair.berkeley.edu/blog/",
+    "https://openai.com/news/",
+    "https://deepmind.google/discover/blog/",
+    "https://news.stanford.edu/stories/topic/artificial-intelligence",
+    # Software Engineering, Systems & Infrastructure
     "https://blog.cloudflare.com/",
     "https://lwn.net/",
     "https://simonwillison.net/",
+    "https://engineering.fb.com/",
+    "https://netflixtechblog.com/",
+    "https://github.blog/engineering/",
+    "https://stackoverflow.blog/",
+    "https://martin.kleppmann.com/",
+    "https://jvns.ca/",
+    "https://eli.thegreenplace.net/",
+    "https://danluu.com/",
+    "https://rachelbythebay.com/w/",
+    # Languages, Frameworks & Databases Docs
+    "https://docs.python.org/3/whatsnew/index.html",
+    "https://sqlite.org/docs.html",
+    "https://fastapi.tiangolo.com/",
+    "https://go.dev/blog/",
+    "https://blog.rust-lang.org/",
+    "https://doc.rust-lang.org/book/",
+    "https://numpy.org/doc/stable/",
+    "https://scikit-learn.org/stable/user_guide.html",
+    "https://kubernetes.io/docs/concepts/",
+    "https://www.postgresql.org/docs/current/",
+    "https://redis.io/docs/latest/",
+    # Science, Space, Math & Medicine
+    "https://www.nasa.gov/news/all-news/",
+    "https://www.quantamagazine.org/",
+    "https://phys.org/",
+    "https://www.sciencedaily.com/news/computers_math/artificial_intelligence/",
+    "https://elifesciences.org/",
+    "https://journals.plos.org/plosone/",
+    "https://www.smithsonianmag.com/science-nature/",
+    "https://arstechnica.com/science/",
+    # Philosophy, Encyclopedia, Literature & Open Knowledge
+    "https://plato.stanford.edu/",
+    "https://en.wikibooks.org/wiki/Main_Page",
+    "https://simple.wikipedia.org/wiki/Main_Page",
+    "https://standardebooks.org/ebooks",
+    "https://www.gutenberg.org/browse/scores/top",
+    "https://www.eff.org/deeplinks",
+    "https://www.bbc.com/news/technology",
+    "https://www.npr.org/sections/technology/",
 ]
 
 
-def is_safe_public_url(url: str) -> bool:
-    """Reject non-HTTP(S), localhost, private IPs, and unsupported binary URLs."""
+BANNED_HOSTS = {
+    "localhost", "localhost.localdomain", "metadata.google.internal",
+    "metadata", "169.254.169.254", "0.0.0.0", "::", "::1",
+}
+
+
+def _is_unsafe_ip(ip_obj) -> bool:
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+    )
+
+
+def is_safe_public_url(url: str, allow_sitemap_ext: bool = False, check_dns: bool = True) -> bool:
+    """Reject non-HTTP(S), localhost, private/metadata IPs, DNS-to-private SSRF, and unsafe extensions."""
     try:
         p = urlparse(url)
     except Exception:
         return False
     if p.scheme not in ("http", "https") or not p.netloc:
         return False
-    host = (p.hostname or "").lower()
-    if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+    host = (p.hostname or "").lower().rstrip(".")
+    if not host or host in BANNED_HOSTS or host.endswith((".local", ".internal", ".localhost")):
         return False
+    is_literal_ip = False
     try:
         ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+        is_literal_ip = True
+        if _is_unsafe_ip(ip):
             return False
     except ValueError:
         pass
+    if check_dns and not is_literal_ip:
+        try:
+            infos = socket.getaddrinfo(host, None)
+            for info in infos:
+                addr = info[4][0].split("%", 1)[0]
+                try:
+                    if _is_unsafe_ip(ipaddress.ip_address(addr)):
+                        return False
+                except ValueError:
+                    continue
+        except socket.gaierror:
+            # Offline or mocked test hostnames fail DNS lookup cleanly downstream
+            pass
+        except Exception:
+            return False
     path_low = (p.path or "").lower()
-    if path_low.endswith(SKIP_EXTENSIONS):
-        return False
     if any(tok in path_low for tok in SKIP_PATH_SUBSTRS):
         return False
+    if allow_sitemap_ext:
+        # Allow .xml / .xml.gz sitemaps while still blocking all binary/media executables
+        non_xml_ext = tuple(e for e in SKIP_EXTENSIONS if e not in (".xml", ".gz"))
+        if path_low.endswith(non_xml_ext):
+            return False
+    else:
+        if path_low.endswith(SKIP_EXTENSIONS):
+            return False
     return True
 
 
@@ -176,7 +291,7 @@ def _parse_robots_extras(lines: list[str]) -> tuple[list[str], float | None]:
         k = key.strip().lower()
         v = val.strip()
         if k == "sitemap":
-            if v.startswith(("http://", "https://")) and v not in seen_sm:
+            if v.startswith(("http://", "https://")) and is_safe_public_url(v, allow_sitemap_ext=True) and v not in seen_sm:
                 seen_sm.add(v)
                 sitemaps.append(v)
         elif k == "user-agent":
@@ -237,25 +352,52 @@ class DomainState:
     crawl_delay: float = DEFAULT_DOMAIN_DELAY_SEC
 
 
+MAX_REDIRECTS = 5
+
+
 async def _read_bounded_bytes(
-    client: httpx.AsyncClient, url: str, max_bytes: int, timeout: float = 12.0
-) -> tuple[int, dict[str, str], bytes] | None:
-    """Stream an HTTP GET response and abort immediately if size exceeds max_bytes."""
-    async with client.stream("GET", url, timeout=timeout) as resp:
-        headers = {k.lower(): v for k, v in resp.headers.items()}
-        cl = headers.get("content-length")
-        if cl and cl.isdigit() and int(cl) > max_bytes:
-            return resp.status_code, headers, b""
-        buf = bytearray()
-        async for chunk in resp.aiter_bytes(chunk_size=16_384):
-            buf.extend(chunk)
-            if len(buf) > max_bytes:
-                return resp.status_code, headers, b""
-        return resp.status_code, headers, bytes(buf)
+    client: httpx.AsyncClient,
+    url: str,
+    max_bytes: int,
+    timeout: float = 12.0,
+    allow_sitemap_ext: bool = False,
+    redirect_guard=None,
+) -> tuple[int, dict[str, str], bytes, str] | None:
+    """Stream HTTP GET with explicit redirect SSRF validation and hard byte size cap."""
+    cur_url = url
+    for _hop in range(MAX_REDIRECTS + 1):
+        if not is_safe_public_url(cur_url, allow_sitemap_ext=allow_sitemap_ext):
+            raise ValueError(f"Unsafe public URL blocked: {cur_url}")
+        async with client.stream("GET", cur_url, timeout=timeout, follow_redirects=False) as resp:
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = headers.get("location")
+                if not loc:
+                    return resp.status_code, headers, b"", cur_url
+                nxt = urljoin(cur_url, loc.strip())
+                if not is_safe_public_url(nxt, allow_sitemap_ext=allow_sitemap_ext):
+                    raise ValueError(f"Blocked unsafe redirect target: {nxt}")
+                if redirect_guard is not None:
+                    ok_redir, redir_reason = await redirect_guard(cur_url, nxt)
+                    if not ok_redir:
+                        raise ValueError(f"Redirect blocked ({redir_reason}): {nxt}")
+                cur_url = nxt
+                continue
+
+            cl = headers.get("content-length")
+            if cl and cl.isdigit() and int(cl) > max_bytes:
+                return resp.status_code, headers, b"", cur_url
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes(chunk_size=16_384):
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    return resp.status_code, headers, b"", cur_url
+            return resp.status_code, headers, bytes(buf), cur_url
+    raise ValueError(f"Too many redirects (> {MAX_REDIRECTS}) for {url}")
 
 
-def extract_clean_article(url: str, html_text: str) -> tuple[str, str, list[str]]:
-    """Extract clean article title, readable prose (+ date metadata), and outbound links."""
+def extract_clean_article(url: str, html_text: str) -> tuple[str, str, list[str], str, str]:
+    """Extract title, readable text, outbound links, publication date, and detected license."""
     from bs4 import BeautifulSoup
 
     soup = BeautifulSoup(html_text, "html.parser")
@@ -275,6 +417,22 @@ def extract_clean_article(url: str, html_text: str) -> tuple[str, str, list[str]
         t_tag = soup.find("time", attrs={"datetime": True})
         if t_tag:
             pub_date = str(t_tag.get("datetime", "")).strip()[:32]
+
+    license_name = ""
+    lic_link = soup.find("a", attrs={"rel": lambda r: r and "license" in str(r).lower()}) or soup.find(
+        "link", attrs={"rel": lambda r: r and "license" in str(r).lower()}
+    )
+    if lic_link and lic_link.get("href"):
+        href_l = str(lic_link["href"]).lower()
+        if "creativecommons.org/licenses/" in href_l:
+            license_name = href_l.split("creativecommons.org/licenses/", 1)[1].strip("/").upper()
+            license_name = f"CC-{license_name}"[:40]
+        else:
+            license_name = lic_link.get_text(strip=True)[:40] or "see-source-license"
+    if not license_name:
+        meta_lic = soup.find("meta", attrs={"name": "license"}) or soup.find("meta", attrs={"name": "rights"})
+        if meta_lic and meta_lic.get("content"):
+            license_name = str(meta_lic["content"]).strip()[:48]
 
     # Collect outbound links BEFORE decomposing nav/body wrappers (skip obvious footer/nav chrome)
     raw_links: list[str] = []
@@ -321,8 +479,10 @@ def extract_clean_article(url: str, html_text: str) -> tuple[str, str, list[str]
     header_lines = [f"Title: {title}", f"Source URL: {url}"]
     if pub_date:
         header_lines.append(f"Published: {pub_date}")
+    if license_name:
+        header_lines.append(f"License: {license_name}")
     full_text = "\n".join(header_lines) + "\n\n" + body
-    return title, full_text, raw_links
+    return title, full_text, raw_links, pub_date, license_name
 
 
 class RobotsWebCrawler:
@@ -340,10 +500,12 @@ class RobotsWebCrawler:
         max_page_bytes: int = MAX_PAGE_BYTES,
         max_depth: int = MAX_CRAWL_DEPTH,
         max_pages_per_run: int = MAX_PAGES_PER_RUN,
+        is_blocked_fn=None,
     ) -> None:
         self._log = log_fn
         self._ingest = ingest_fn
         self._is_visited = is_visited_fn
+        self._is_blocked = is_blocked_fn or (lambda _u: False)
 
         self.domain_delay_sec = float(domain_delay_sec)
         self.max_page_bytes = int(max_page_bytes)
@@ -364,6 +526,7 @@ class RobotsWebCrawler:
 
         # Telemetry metrics
         self.pages_in_run = 0
+        self._run_cap_logged = False
         self.robots_allowed = 0
         self.robots_blocked = 0
         self.sitemaps_parsed = 0
@@ -375,6 +538,7 @@ class RobotsWebCrawler:
     def reset_run(self) -> None:
         """Start a fresh run quota while preserving robots.txt cache and domain cooldowns."""
         self.pages_in_run = 0
+        self._run_cap_logged = False
         self._log("Run Reset", f"Crawl run counter reset (limit {self.max_pages_per_run} pages)")
 
     def _domain_state(self, domain: str) -> DomainState:
@@ -385,12 +549,39 @@ class RobotsWebCrawler:
             self.domain_states[d] = st
         return st
 
+    def remove_from_frontier(self, url: str | None = None, domain: str | None = None) -> int:
+        """Purge a removed URL or domain from the pending crawl frontier and sitemap queue."""
+        removed = 0
+        dom_low = domain.lower().strip() if domain else ""
+        url_norm = normalize_web_url(url) if url else ""
+        kept_f: deque[tuple[str, int, str]] = deque(maxlen=self.frontier.maxlen)
+        for u, d, t in self.frontier:
+            u_dom = urlparse(u).netloc.lower()
+            if (url and (u == url or normalize_web_url(u) == url_norm)) or (dom_low and u_dom == dom_low):
+                removed += 1
+                self._frontier_seen.discard(normalize_web_url(u))
+            else:
+                kept_f.append((u, d, t))
+        self.frontier = kept_f
+
+        kept_s: deque[str] = deque(maxlen=self._pending_sitemaps.maxlen)
+        for sm in self._pending_sitemaps:
+            sm_dom = urlparse(sm).netloc.lower()
+            if dom_low and sm_dom == dom_low:
+                removed += 1
+            else:
+                kept_s.append(sm)
+        self._pending_sitemaps = kept_s
+        return removed
+
     def enqueue_url(self, url: str, depth: int = 0, tag: str = "web", front: bool = False) -> bool:
         if depth > self.max_depth:
             return False
         if not is_safe_public_url(url):
             return False
         norm = normalize_web_url(url)
+        if self._is_blocked(url) or self._is_blocked(norm):
+            return False
         if self._is_visited(url) or self._is_visited(norm) or norm in self._frontier_seen:
             return False
         self._frontier_seen.add(norm)
@@ -444,6 +635,30 @@ class RobotsWebCrawler:
             st.backoff_sec = HTTP_429_BASE_BACKOFF
             st.pages_fetched += 1
 
+    async def _redirect_guard_web(self, client: httpx.AsyncClient, cur_url: str, next_url: str) -> tuple[bool, str]:
+        if self._is_blocked(next_url):
+            return False, "source-blocked"
+        cur_p = urlparse(cur_url)
+        nxt_p = urlparse(next_url)
+        cur_origin = f"{cur_p.scheme.lower()}://{cur_p.netloc.lower()}"
+        nxt_origin = f"{nxt_p.scheme.lower()}://{nxt_p.netloc.lower()}"
+        if nxt_origin == cur_origin:
+            entry = self.robots_cache.get(cur_origin)
+            if entry and entry.parser is not None and not entry.parser.can_fetch(USER_AGENT, next_url):
+                self.robots_blocked += 1
+                return False, "robots.txt Disallow (redirect)"
+            return True, "ok"
+        # Cross-origin redirect: must verify target domain's robots.txt before fetching!
+        entry = await self.get_robots(client, next_url)
+        if entry.disallow_all:
+            self.robots_blocked += 1
+            return False, f"robots-disallow cross-origin (HTTP {entry.status})"
+        if not entry.allow_all and entry.parser is not None:
+            if not (entry.parser.can_fetch(USER_AGENT, next_url) and entry.parser.can_fetch(BOT_NAME, next_url)):
+                self.robots_blocked += 1
+                return False, "robots.txt Disallow cross-origin"
+        return True, "ok"
+
     async def get_robots(self, client: httpx.AsyncClient, url: str) -> RobotsEntry:
         """Fetch & parse /robots.txt for the URL's origin, enforcing RFC 9309 rules."""
         p = urlparse(url)
@@ -455,16 +670,33 @@ class RobotsWebCrawler:
         if cached and (now - cached.fetched_at) < ROBOTS_CACHE_TTL_SEC:
             return cached
 
+        if not is_safe_public_url(f"{origin}/robots.txt", allow_sitemap_ext=True):
+            entry = RobotsEntry(origin=origin, fetched_at=now, status=0, allow_all=False, disallow_all=True)
+            self.robots_cache[origin] = entry
+            return entry
+
         robots_url = f"{origin}/robots.txt"
         st = self._domain_state(domain)
         try:
-            res_tuple = await _read_bounded_bytes(client, robots_url, MAX_ROBOTS_BYTES, timeout=8.0)
+            async def _robots_redir_guard(src: str, dst: str) -> tuple[bool, str]:
+                sp, dp = urlparse(src), urlparse(dst)
+                # Only allow safe public redirects cleanly; prevent internal SSRF
+                if not is_safe_public_url(dst, allow_sitemap_ext=True):
+                    return False, "unsafe-redirect"
+                # Reject redirecting robots.txt to non-robots arbitrary paths on other domains unless /robots.txt
+                if dp.netloc.lower() != sp.netloc.lower() and not dp.path.lower().endswith("/robots.txt"):
+                    return False, "cross-domain-non-robots-redirect"
+                return True, "ok"
+
+            res_tuple = await _read_bounded_bytes(
+                client, robots_url, MAX_ROBOTS_BYTES, timeout=8.0, redirect_guard=_robots_redir_guard
+            )
             self._record_domain_request(domain)
             if res_tuple is None:
                 entry = RobotsEntry(origin=origin, fetched_at=now, status=0, allow_all=False, disallow_all=True)
                 self.robots_cache[origin] = entry
                 return entry
-            status, headers, raw = res_tuple
+            status, headers, raw, _final_url = res_tuple
         except Exception as exc:
             st.paused_until = now + 60.0
             st.pause_reason = f"robots.txt error: {str(exc)[:40]}"
@@ -500,12 +732,15 @@ class RobotsWebCrawler:
         sitemaps, delay = _parse_robots_extras(lines)
         if not sitemaps:
             try:
-                sitemaps = list(rp.site_maps() or [])
+                raw_sms = list(rp.site_maps() or [])
+                sitemaps = [s for s in raw_sms if is_safe_public_url(s, allow_sitemap_ext=True)]
             except Exception:
                 sitemaps = []
 
         if delay is not None:
             st.crawl_delay = max(self.domain_delay_sec, delay)
+            # Enforce the parsed stricter Crawl-delay immediately from the robots.txt request timestamp
+            st.next_allowed_at = max(st.next_allowed_at, st.last_request_at + st.crawl_delay)
             if delay > MAX_CRAWL_DELAY_SEC:
                 st.paused_until = now + 600.0
                 st.pause_reason = f"Crawl-delay {int(delay)}s > cap"
@@ -573,13 +808,13 @@ class RobotsWebCrawler:
         return True, "ok", wait_needed
 
     async def parse_sitemap(self, client: httpx.AsyncClient, sitemap_url: str, depth: int = 0) -> int:
-        """Fetch an XML (or .xml.gz) sitemap referenced by robots.txt and enqueue newest URLs."""
+        """Fetch an XML (or .xml.gz) sitemap referenced by robots.txt with full SSRF, gzip-bomb, and XML checks."""
         if depth > 1 or sitemap_url in self._parsed_sitemaps:
             return 0
-        # Bypass SKIP_EXTENSIONS .xml guard specifically when checking robots permission for sitemap
-        p = urlparse(sitemap_url)
-        if p.scheme not in ("http", "https") or not p.netloc:
+        if not is_safe_public_url(sitemap_url, allow_sitemap_ext=True):
+            self._log("Blocked", f"Unsafe sitemap URL rejected: {sitemap_url}", sitemap_url, ok=False)
             return 0
+        p = urlparse(sitemap_url)
         domain = p.netloc.lower()
         now = time.time()
         st = self._domain_state(domain)
@@ -597,23 +832,45 @@ class RobotsWebCrawler:
             self._parsed_sitemaps.clear()
 
         try:
-            res = await _read_bounded_bytes(client, sitemap_url, MAX_SITEMAP_BYTES, timeout=12.0)
+            async def _sm_redir_guard(src: str, dst: str) -> tuple[bool, str]:
+                if not is_safe_public_url(dst, allow_sitemap_ext=True):
+                    return False, "unsafe-sitemap-redirect"
+                return await self._redirect_guard_web(client, src, dst)
+
+            res = await _read_bounded_bytes(
+                client,
+                sitemap_url,
+                MAX_SITEMAP_BYTES,
+                timeout=12.0,
+                allow_sitemap_ext=True,
+                redirect_guard=_sm_redir_guard,
+            )
             self._record_domain_request(domain)
             if res is None:
                 return 0
-            status, headers, raw = res
+            status, headers, raw, _final_sm = res
             self._handle_http_status(domain, status, headers.get("retry-after"))
             if status >= 400 or not raw:
                 return 0
 
             if sitemap_url.endswith(".gz") or headers.get("content-encoding", "").lower() == "gzip" or raw[:2] == b"\x1f\x8b":
                 try:
-                    raw = gzip.decompress(raw)[:MAX_SITEMAP_BYTES]
+                    d_obj = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    decompressed = d_obj.decompress(raw, MAX_SITEMAP_BYTES + 1)
+                    if len(decompressed) > MAX_SITEMAP_BYTES:
+                        self.rejected_oversize += 1
+                        return 0
+                    raw = decompressed
                 except Exception:
-                    pass
+                    return 0
             xml_text = raw.decode("utf-8", errors="replace")
+            head_low = xml_text[:4096].lower()
+            if "<!doctype" in head_low or "<!entity" in head_low:
+                self._log("Blocked", f"Rejected XML with DOCTYPE/ENTITY in sitemap: {domain}", sitemap_url, ok=False)
+                return 0
             root = ET.fromstring(xml_text)
-        except Exception:
+        except Exception as exc:
+            self._log("Sitemap Skip", f"{domain}: {str(exc)[:80]}", sitemap_url, ok=False)
             return 0
 
         self.sitemaps_parsed += 1
@@ -631,7 +888,7 @@ class RobotsWebCrawler:
                             loc = ch.text.strip()
                         elif t == "lastmod" and ch.text:
                             lastmod = ch.text.strip()
-                    if loc:
+                    if loc and is_safe_public_url(loc, allow_sitemap_ext=True):
                         # Prefer news / recent / post / blog sitemaps
                         score = (lastmod or "") + ("~news" if "news" in loc.lower() or "post" in loc.lower() else "")
                         children.append((score, loc))
@@ -676,7 +933,7 @@ class RobotsWebCrawler:
         if self.pages_in_run == 0 and not self.frontier:
             seeds = list(PUBLIC_SEED_URLS)
             random.shuffle(seeds)
-            for su in seeds[:4]:
+            for su in seeds[:12]:
                 if self.enqueue_url(su, depth=0, tag="seed"):
                     queued += 1
 
@@ -697,13 +954,14 @@ class RobotsWebCrawler:
             if queued >= 15:
                 break
 
-        # 3. Probe next seed origin's /robots.txt to discover its sitemaps & rules
-        origin = PUBLIC_SEED_ORIGINS[self._seed_idx % len(PUBLIC_SEED_ORIGINS)]
-        self._seed_idx += 1
-        entry = await self.get_robots(client, origin + "/")
-        if not entry.sitemaps and not entry.disallow_all:
-            if self.enqueue_url(origin + "/", depth=0, tag="seed"):
-                queued += 1
+        # 3. Probe next 2 seed origins' /robots.txt to discover sitemaps & rules across more domains
+        for _ in range(2):
+            origin = PUBLIC_SEED_ORIGINS[self._seed_idx % len(PUBLIC_SEED_ORIGINS)]
+            self._seed_idx += 1
+            entry = await self.get_robots(client, origin + "/")
+            if not entry.sitemaps and not entry.disallow_all:
+                if self.enqueue_url(origin + "/", depth=0, tag="seed"):
+                    queued += 1
 
         # 4. Real-time breaking web articles via Hacker News Top/New Stories
         try:
@@ -713,9 +971,9 @@ class RobotsWebCrawler:
             ])
             r = await client.get(endpoint, timeout=8.0)
             if r.status_code == 200:
-                ids = [int(i) for i in (r.json() or [])[:35] if int(i) not in self._hn_ids_seen]
+                ids = [int(i) for i in (r.json() or [])[:45] if int(i) not in self._hn_ids_seen]
                 random.shuffle(ids)
-                for sid in ids[:5]:
+                for sid in ids[:8]:
                     self._hn_ids_seen.add(sid)
                     ir = await client.get(f"https://hacker-news.firebaseio.com/v0/item/{sid}.json", timeout=6.0)
                     if ir.status_code == 200:
@@ -731,31 +989,80 @@ class RobotsWebCrawler:
 
         return queued
 
-    def _pop_ready_frontier_url(self) -> tuple[str, int, str] | None:
-        """Pick earliest ready frontier URL, preferring origins with cached robots.txt."""
-        if not self.frontier:
-            return None
+    def _pop_ready_distinct_domains(self, max_items: int = 3) -> list[tuple[str, int, str]]:
+        """Pick up to max_items ready URLs across DISTINCT domains (respecting per-domain limits)."""
+        if not self.frontier or time.time() < self._global_pause_until:
+            return []
         now = time.time()
-        if now < self._global_pause_until:
-            return None
-        fallback_idx: int | None = None
-        for idx, (url, _depth, _tag) in enumerate(self.frontier):
+        chosen: list[tuple[str, int, str]] = []
+        chosen_domains: set[str] = set()
+        kept: deque[tuple[str, int, str]] = deque(maxlen=self.frontier.maxlen)
+        # First pass: prefer cached-robots ready domains, one per domain
+        deferred: list[tuple[str, int, str]] = []
+        while self.frontier:
+            item = self.frontier.popleft()
+            url, _depth, _tag = item
             p = urlparse(url)
             origin = f"{p.scheme.lower()}://{p.netloc.lower()}"
             domain = p.netloc.lower()
             st = self._domain_state(domain)
-            if now >= st.paused_until and now >= st.next_allowed_at:
+            if (
+                len(chosen) < max_items
+                and domain not in chosen_domains
+                and now >= st.paused_until
+                and now >= st.next_allowed_at
+            ):
                 if origin in self.robots_cache:
-                    item = self.frontier[idx]
-                    del self.frontier[idx]
-                    return item
-                if fallback_idx is None:
-                    fallback_idx = idx
-        if fallback_idx is not None:
-            item = self.frontier[fallback_idx]
-            del self.frontier[fallback_idx]
-            return item
-        return None
+                    chosen.append(item)
+                    chosen_domains.add(domain)
+                    continue
+                deferred.append(item)
+                continue
+            kept.append(item)
+        # Second pass: fill remaining slots from ready uncached domains
+        for item in deferred:
+            url, _depth, _tag = item
+            domain = urlparse(url).netloc.lower()
+            if len(chosen) < max_items and domain not in chosen_domains:
+                chosen.append(item)
+                chosen_domains.add(domain)
+            else:
+                kept.append(item)
+        self.frontier = kept
+        return chosen
+
+    async def fetch_next(self, client: httpx.AsyncClient, max_parallel: int = 3):
+        """Autonomous step: check run cap, discover latest sitemaps/links, and crawl up to 3 distinct domains safely."""
+        if self.pages_in_run >= self.max_pages_per_run:
+            if not self._run_cap_logged:
+                self._run_cap_logged = True
+                self._log("Run Cap", f"Reached {self.pages_in_run}/{self.max_pages_per_run} web pages/run")
+            return None
+
+        now = time.time()
+        if now < self._global_pause_until:
+            return None
+
+        if len(self.frontier) < 10 or (now - self._last_discovery_at) > 45.0:
+            await self.discover_live_urls(client)
+
+        batch = self._pop_ready_distinct_domains(max_items=max_parallel)
+        if not batch:
+            await self.discover_live_urls(client)
+            batch = self._pop_ready_distinct_domains(max_items=max_parallel)
+            if not batch:
+                return None
+
+        if len(batch) == 1:
+            url, depth, _tag = batch[0]
+            doc = await self.fetch_url(client, url, source="web", depth=depth, allow_short_wait=True)
+            return [doc] if doc else []
+
+        results = await asyncio.gather(
+            *[self.fetch_url(client, u, source="web", depth=d, allow_short_wait=False) for u, d, _t in batch],
+            return_exceptions=True,
+        )
+        return [r for r in results if r is not None and not isinstance(r, BaseException)]
 
     async def fetch_url(
         self,
@@ -767,6 +1074,8 @@ class RobotsWebCrawler:
     ):
         """Fetch a single URL safely with full robots.txt, rate-limit, size, and 429/403 safeguards."""
         norm = normalize_web_url(url)
+        if self._is_blocked(url) or self._is_blocked(norm):
+            return None
         if self._is_visited(url) or self._is_visited(norm):
             return None
         if depth > self.max_depth:
@@ -793,11 +1102,17 @@ class RobotsWebCrawler:
 
         self._log("Crawling", f"[d={depth}] {url[:75]}", url=url)
         try:
-            res = await _read_bounded_bytes(client, url, self.max_page_bytes, timeout=12.0)
+            res = await _read_bounded_bytes(
+                client,
+                url,
+                self.max_page_bytes,
+                timeout=12.0,
+                redirect_guard=lambda s, d: self._redirect_guard_web(client, s, d),
+            )
             self._record_domain_request(domain)
             if res is None:
                 return None
-            status, headers, raw = res
+            status, headers, raw, final_url = res
             self._handle_http_status(domain, status, headers.get("retry-after"))
 
             if status in (429, 403) or status >= 400:
@@ -814,12 +1129,16 @@ class RobotsWebCrawler:
                 if len(text_body.strip()) < 250:
                     return None
                 self.pages_in_run += 1
-                return self._ingest(url, domain, source, f"Title: {domain}\nSource URL: {url}\n\n{text_body}")
+                return self._ingest(
+                    final_url, domain, source,
+                    f"Title: {domain}\nSource URL: {final_url}\n\n{text_body}",
+                    published_at="", license_name="",
+                )
 
             if "text/html" not in ctype and "application/xhtml+xml" not in ctype:
                 return None
 
-            title, full_text, outbound = extract_clean_article(url, text_body)
+            title, full_text, outbound, pub_date, lic_name = extract_clean_article(final_url, text_body)
             if (depth + 1) <= self.max_depth and outbound:
                 random.shuffle(outbound)
                 # Enqueue up to 6 diverse outbound links at depth + 1
@@ -830,38 +1149,16 @@ class RobotsWebCrawler:
                     if self.enqueue_url(nxt, depth=depth + 1, tag="outbound"):
                         added_out += 1
 
-            doc = self._ingest(url, title, source, full_text)
+            doc = self._ingest(
+                final_url, title, source, full_text,
+                published_at=pub_date, license_name=lic_name,
+            )
             if doc:
                 self.pages_in_run += 1
             return doc
         except Exception as exc:
             self._log("Error", f"Web fetch {domain}: {str(exc)[:110]}", url=url, ok=False)
             return None
-
-    async def fetch_next(self, client: httpx.AsyncClient):
-        """Autonomous step: check run cap, discover latest sitemaps/links, and fetch one ready page."""
-        if self.pages_in_run >= self.max_pages_per_run:
-            self._log("Run Cap", f"Reached {self.pages_in_run}/{self.max_pages_per_run} web pages/run")
-            return None
-
-        now = time.time()
-        if now < self._global_pause_until:
-            return None
-
-        if len(self.frontier) < 6 or (now - self._last_discovery_at) > 90.0:
-            await self.discover_live_urls(client)
-
-        ready = self._pop_ready_frontier_url()
-        if not ready:
-            await self.discover_live_urls(client)
-            ready = self._pop_ready_frontier_url()
-            if not ready:
-                return None
-
-        url, depth, _tag = ready
-        # Wait politely if only its freshly fetched robots.txt put it on its first 12s delay
-        doc = await self.fetch_url(client, url, source="web", depth=depth, allow_short_wait=True)
-        return [doc] if doc else []
 
     def stats(self) -> dict:
         now = time.time()

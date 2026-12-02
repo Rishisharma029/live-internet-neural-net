@@ -16,18 +16,15 @@ from __future__ import annotations
 
 import asyncio
 import html
-import ipaddress
 import random
 import re
 import time
-import unicodedata
 import xml.etree.ElementTree as ET
 from collections import deque
-from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from brain_v2 import WebCorpus, WebDocument, clean_text, quality_score
+from brain_v2 import WebCorpus, WebDocument
 from robots_crawler import RobotsWebCrawler, USER_AGENT as UA, is_safe_public_url
 
 # Top ML/AI GitHub repos whose READMEs contain high-quality technical English
@@ -66,7 +63,22 @@ NEWS_RSS = [
     "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
     "https://feeds.npr.org/1001/rss.xml",
     "https://feeds.npr.org/1019/rss.xml",
+    "https://www.nasa.gov/rss/dyn/breaking_news.rss",
+    "https://news.mit.edu/rss/topic/artificial-intelligence2",
+    "https://feeds.arstechnica.com/arstechnica/technology-lab",
 ]
+
+SOURCE_DOMAIN_MAP = {
+    "arxiv":         "Science & AI",
+    "openalex":      "Science & AI",
+    "europepmc":     "Science & AI",
+    "wikipedia":     "Encyclopedia",
+    "news":          "Encyclopedia",
+    "web":           "Encyclopedia",
+    "stackexchange": "Code & Tech",
+    "github":        "Code & Tech",
+    "gutenberg":     "Literature",
+}
 
 
 def _is_safe(url: str) -> bool:
@@ -127,12 +139,19 @@ class CuratedCrawler:
             k: {"ok": 0, "err": 0, "streak_err": 0, "cooldown_until": 0.0, "last_err": ""}
             for k in self.SOURCE_WEIGHTS
         }
+        self._domain_boosts: dict[str, float] = {
+            "Science & AI": 1.0,
+            "Encyclopedia": 1.0,
+            "Code & Tech": 1.0,
+            "Literature": 1.0,
+        }
 
         self._client: httpx.AsyncClient | None = None
         self.robots = RobotsWebCrawler(
             log_fn=self._log,
             ingest_fn=self._ingest,
             is_visited_fn=lambda u: u in self.corpus.visited_urls,
+            is_blocked_fn=lambda u: self.corpus.is_blocked(u),
         )
 
         # State per source
@@ -235,16 +254,40 @@ class CuratedCrawler:
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def set_domain_boosts(self, domain_rows: list[dict]) -> dict[str, float]:
+        """Adaptive benchmark curriculum: increase crawl focus on lagging domains (1.0x - 2.4x)."""
+        losses = [float(r["loss"]) for r in domain_rows if r.get("loss") is not None]
+        if not losses:
+            return dict(self._domain_boosts)
+        best = min(losses)
+        new_boosts = dict(self._domain_boosts)
+        for r in domain_rows:
+            dom = r.get("domain")
+            lv = r.get("loss")
+            if dom and lv is not None:
+                gap = max(0.0, float(lv) - best)
+                new_boosts[dom] = round(min(2.4, 1.0 + gap * 1.8), 2)
+        self._domain_boosts = new_boosts
+        return dict(self._domain_boosts)
+
     def _pick_source(self) -> str:
         now = time.time()
+        web_capped = self.robots.pages_in_run >= self.robots.max_pages_per_run
         candidates = [
             s for s in self.SOURCE_WEIGHTS
             if s in self.enabled_sources
             and self.source_health[s]["cooldown_until"] <= now
+            and not (web_capped and s == "web")
         ]
         if not candidates:
-            candidates = [s for s in self.SOURCE_WEIGHTS if s in self.enabled_sources] or list(self.SOURCE_WEIGHTS)
-        weights = [self.SOURCE_WEIGHTS[s] for s in candidates]
+            candidates = [
+                s for s in self.SOURCE_WEIGHTS
+                if s in self.enabled_sources and not (web_capped and s == "web")
+            ] or list(self.SOURCE_WEIGHTS)
+        weights = [
+            self.SOURCE_WEIGHTS[s] * self._domain_boosts.get(SOURCE_DOMAIN_MAP.get(s, "Encyclopedia"), 1.0)
+            for s in candidates
+        ]
         return random.choices(candidates, weights=weights, k=1)[0]
 
     def _log(self, status: str, detail: str, url: str = "", ok: bool = True) -> None:
@@ -257,13 +300,38 @@ class CuratedCrawler:
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
-                headers={"User-Agent": UA},
+                headers={
+                    "User-Agent": UA,
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
                 follow_redirects=True, timeout=12.0,
             )
         return self._client
 
-    def _ingest(self, url: str, title: str, source: str, raw: str) -> WebDocument | None:
-        doc = self.corpus.add_document(url=url, title=title, source=source, raw_text=raw)
+    def _ingest(
+        self,
+        url: str,
+        title: str,
+        source: str,
+        raw: str,
+        published_at: str = "",
+        license_name: str = "",
+    ) -> WebDocument | None:
+        default_licenses = {
+            "wikipedia": "CC BY-SA 4.0",
+            "gutenberg": "Public Domain (US)",
+            "arxiv": "arXiv License / CC",
+            "stackexchange": "CC BY-SA 4.0",
+        }
+        eff_lic = license_name or default_licenses.get(source, "Unknown / Attribution-Required")
+        doc = self.corpus.add_document(
+            url=url,
+            title=title,
+            source=source,
+            raw_text=raw,
+            published_at=published_at,
+            license_name=eff_lic,
+        )
         if doc:
             self.source_counts[source] = self.source_counts.get(source, 0) + 1
             self._log("Ingested", f"[{source}] {title[:55]} · q={doc.quality:.2f}", url)
@@ -361,11 +429,13 @@ class CuratedCrawler:
                 t_el  = entry.find("a:title",   ns)
                 s_el  = entry.find("a:summary", ns)
                 id_el = entry.find("a:id",      ns)
+                pub_el = entry.find("a:published", ns)
                 if t_el is None or s_el is None:
                     continue
                 title    = re.sub(r"\s+", " ", t_el.text or "").strip()
                 abstract = re.sub(r"\s+", " ", s_el.text or "").strip()
                 url      = (id_el.text or "").strip()
+                pub_date = (pub_el.text or "").strip()[:10] if pub_el is not None else ""
                 authors  = [
                     n_el.text
                     for a in entry.findall("a:author", ns)
@@ -382,7 +452,7 @@ class CuratedCrawler:
                     f"Categories: {', '.join(cats_found[:4])}\n\n"
                     f"Abstract:\n{abstract}"
                 )
-                doc = self._ingest(url, title, "arxiv", body)
+                doc = self._ingest(url, title, "arxiv", body, published_at=pub_date)
                 if doc:
                     results.append(doc)
         except ET.ParseError:
@@ -580,13 +650,14 @@ class CuratedCrawler:
             url = f"https://europepmc.org/article/MED/{pmid}" if pmid else f"https://europepmc.org/search?query={q}"
             authors = item.get("authorString") or ""
             journal = item.get("journalTitle") or ""
+            pub_date = str(item.get("firstPublicationDate") or item.get("pubYear") or "")[:10]
             body = (
                 f"Title: {title}\n"
                 f"Authors: {authors}\n"
                 f"Journal: {journal}\n\n"
                 f"Abstract:\n{abstract}"
             )
-            doc = self._ingest(url, title, "europepmc", body)
+            doc = self._ingest(url, title, "europepmc", body, published_at=pub_date)
             if doc:
                 results.append(doc)
         return results
@@ -631,7 +702,9 @@ class CuratedCrawler:
                 title = item.get("title") or ""
                 doi   = item.get("doi") or ""
                 url   = doi if doi else f"https://openalex.org/{item.get('id','')}"
-
+                pub_date = str(item.get("publication_date") or "")[:10]
+                oa_info = item.get("open_access") or {}
+                lic_name = str((item.get("primary_location") or {}).get("license") or oa_info.get("oa_status") or "")
                 # Reconstruct abstract from inverted index
                 inv_abs = item.get("abstract_inverted_index") or {}
                 if inv_abs:
@@ -659,7 +732,7 @@ class CuratedCrawler:
                     f"Concepts: {', '.join(filter(None, concepts))}\n\n"
                     f"Abstract:\n{abstract}"
                 )
-                doc = self._ingest(url, title, "openalex", body)
+                doc = self._ingest(url, title, "openalex", body, published_at=pub_date, license_name=lic_name)
                 if doc:
                     results.append(doc)
             return results
@@ -677,7 +750,6 @@ class CuratedCrawler:
             random.shuffle(self._github_pool)
         repo     = self._github_pool.pop()
         raw_url  = f"https://raw.githubusercontent.com/{repo}/master/README.md"
-        api_url  = f"https://api.github.com/repos/{repo}/readme"
         self._log("Fetching", f"GitHub README: {repo}", raw_url)
 
         for branch in ("main", "master"):
@@ -716,11 +788,13 @@ class CuratedCrawler:
                 link_el = item.find("link")
                 title_el= item.find("title")
                 desc_el = item.find("description")
+                pub_el  = item.find("pubDate")
                 if link_el is None or title_el is None:
                     continue
                 link  = (link_el.text or "").strip()
                 title = (title_el.text or "").strip()
                 desc  = _strip_html(desc_el.text or "") if desc_el is not None else ""
+                pub_date = (pub_el.text or "").strip()[:32] if pub_el is not None else ""
                 if not link or not _is_safe(link) or link in self.corpus.visited_urls:
                     continue
                 # Respect robots.txt and domain rate limit before fetching full article HTML
@@ -738,7 +812,7 @@ class CuratedCrawler:
                     body = desc
                 if len(body) >= 300:
                     full_text = f"{title}\n\n{body}"
-                    doc = self._ingest(link, title, "news", full_text)
+                    doc = self._ingest(link, title, "news", full_text, published_at=pub_date)
                     if doc:
                         results.append(doc)
                 if len(results) >= 2:

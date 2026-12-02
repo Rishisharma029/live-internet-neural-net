@@ -18,6 +18,7 @@
     gutenberg:     '#f59e0b',
     news:          '#64748b',
     'user-url':    '#ec4899',
+    'grok-teacher':'#f43f5e',
     local:         '#22c55e',
     web:           '#94a3b8',
   };
@@ -449,7 +450,7 @@
 
     if ($('hygieneMeta')) {
       $('hygieneMeta').innerHTML =
-        `<span class="mono-sm">Corpus: ${cr.active_docs || (cr.docs || []).length}/120</span>` +
+        `<span class="mono-sm">Corpus: ${cr.active_docs || (cr.docs || []).length}/240</span>` +
         `<span class="mono-sm">Filtered: ${cr.rejected_quality || 0} qual · ${cr.rejected_dup || 0} dup</span>`;
     }
 
@@ -459,7 +460,21 @@
       const pauseTag = pausedCnt > 0 ? ` · ${pausedCnt} paused` : '';
       $('robotsMeta').innerHTML =
         `<span class="mono-sm">robots.txt: ${rs.robots_allowed || 0} ok · ${rs.robots_blocked || 0} skip · ${rs.sitemaps_parsed || 0} map</span>` +
-        `<span class="mono-sm">${rs.domain_delay_sec || 12}s/dom · d≤${rs.max_depth ?? 2} · ${rs.pages_in_run || 0}/${rs.max_pages_per_run || 500}${pauseTag}</span>`;
+        `<span class="mono-sm">${rs.domain_delay_sec || 12}s/dom · d≤${rs.max_depth ?? 2} · ${rs.pages_in_run || 0}/${rs.max_pages_per_run || 1000}${pauseTag}</span>`;
+    }
+
+    if ($('selfCrawlerSummary')) {
+      const rs = cr.robots_stats || {};
+      const ev0Txt = cr.events && cr.events[0] ? `${cr.events[0].status}: ${cr.events[0].detail}` : (cr.status || 'Crawling');
+      $('selfCrawlerSummary').textContent =
+        `Pages: ${fmtNum(cr.total_pages || 0)} · robots.txt ok=${rs.robots_allowed || 0}, skip=${rs.robots_blocked || 0}, sitemaps=${rs.sitemaps_parsed || 0}, frontier=${rs.frontier_size || 0} · ${ev0Txt}`;
+    }
+
+    if ($('selfDomainBoosts') && tel.domain_boosts) {
+      const entries = Object.entries(tel.domain_boosts);
+      $('selfDomainBoosts').innerHTML = entries.map(([dom, mul]) =>
+        `<span class="chip-btn" style="cursor:default">${escHtml(dom)}: <strong style="color:${Number(mul) > 1.2 ? 'var(--acc)' : 'var(--pos)'}">${Number(mul).toFixed(2)}×</strong></span>`
+      ).join('');
     }
 
     const ev0 = cr.events && cr.events[0];
@@ -542,6 +557,37 @@
               <span class="bench-acc">${d.acc != null ? `${Number(d.acc).toFixed(1)}%` : '--'}</span>
             </div>`).join('');
       }
+    }
+
+    // Fixed benchmark + regression alert banner
+    const fb = tel.fixed_benchmark || null;
+    const ra = tel.regression_alert || (fb && fb.regression) || null;
+    if ($('benchAlertBanner') && ra) {
+      const sev = ra.active ? (ra.severity === 'critical' ? 'critical' : 'warn') : 'ok';
+      $('benchAlertBanner').className = `alert-banner ${sev}`;
+      $('benchAlertBanner').textContent = ra.message || (ra.active ? 'Benchmark regression detected' : 'Fixed benchmark healthy');
+    }
+    if ($('fixedBenchBody') && fb && Array.isArray(fb.domains) && fb.domains.length) {
+      if ($('fixedBenchMeta')) {
+        $('fixedBenchMeta').textContent =
+          `step ${fmtNum(fb.step || 0)} · loss ${Number(fb.bench_loss || 0).toFixed(3)} · ${Number(fb.bench_bpb || 0).toFixed(2)} bpb · best ${Number(fb.best_loss || fb.bench_loss || 0).toFixed(3)}`;
+      }
+      $('fixedBenchBody').innerHTML =
+        `<div class="bench-head"><span>Domain</span><span style="text-align:right">Docs</span><span style="text-align:right">Loss</span><span style="text-align:right">BPB</span><span style="text-align:right">Δ Best</span><span style="text-align:right">Acc</span></div>` +
+        fb.domains.map((d) => {
+          const dlt = Number(d.delta_vs_best || 0);
+          const dTxt = dlt > 0 ? `+${dlt.toFixed(3)}` : dlt.toFixed(3);
+          const dCol = dlt > 0.08 ? 'var(--neg)' : (dlt <= 0 ? 'var(--pos)' : 'var(--t2)');
+          return `
+            <div class="bench-row">
+              <span class="bench-dom">${escHtml(d.domain)}</span>
+              <span class="bench-num">${d.docs || 0}</span>
+              <span class="bench-num">${Number(d.loss || 0).toFixed(3)}</span>
+              <span class="bench-num">${Number(d.bpb || 0).toFixed(2)}</span>
+              <span class="bench-num" style="color:${dCol}">${dTxt}</span>
+              <span class="bench-acc">${Number(d.acc || 0).toFixed(1)}%</span>
+            </div>`;
+        }).join('');
     }
 
     // Ingested pages list
@@ -2092,6 +2138,15 @@
       $('archStatsMeta').textContent =
         `${fmtNum(as.total_docs || 0)} archived · ${fmtChars(as.total_chars || 0)} · SQLite ${Number(as.db_kb || 0).toFixed(0)} KB`;
     }
+    if (tel && tel.bpe_experiment) {
+      renderBpeState(tel.bpe_experiment);
+    }
+    if (tel && tel.gemini) {
+      renderGeminiState(tel.gemini);
+    }
+    if (tel && tel.grok) {
+      renderGrokState(tel.grok);
+    }
   }
 
   $('workspaceTab')?.addEventListener('click', (e) => {
@@ -2157,26 +2212,55 @@
     e.preventDefault();
     const q = $('ragInput').value.trim();
     if (!q) return;
-    $('ragAnswer').innerHTML = '<span class="muted">Retrieving SQLite FTS5 sources &amp; running grounded generation…</span>';
+    $('ragAnswer').innerHTML = '<span class="muted">Retrieving SQLite FTS5 sources &amp; verifying evidence…</span>';
     try {
-      const res = await apiPost('/api/rag/ask', { query: q, top_k: 3, max_new_tokens: 110 });
+      const res = await apiPost('/api/rag/ask', { query: q, top_k: 4, max_new_tokens: 140 });
       $('ragAnswer').textContent = res.answer || res.error || 'No response.';
       const msTxt = res.ms ? ` · ${res.ms} ms` : '';
       $('ragModelMeta').textContent = `${res.model_used || 'SQLite RAG'}${msTxt}`;
+      const evBadge = $('ragEvidenceBadge');
+      if (evBadge && res.evidence_level) {
+        const lvl = res.evidence_level;
+        const labels = {
+          strong: 'Strong Evidence',
+          moderate: 'Moderate Evidence',
+          weak: 'Insufficient Evidence',
+          none: 'No Evidence',
+        };
+        evBadge.className = `ev-badge ${lvl}`;
+        evBadge.textContent = labels[lvl] || lvl;
+      }
       const cits = res.citations || [];
-      $('ragCitations').innerHTML = cits.map((c, idx) => `
-        <div class="tool-item">
-          <div class="tool-item-head">
-            <span style="color:${SRC_COLORS[c.source] || 'var(--acc)'}">[${idx + 1}] ${escHtml(c.source)}</span>
-            <span class="muted">sim ${Number(c.score || 0).toFixed(2)} · q=${Number(c.quality || 0).toFixed(2)}</span>
-          </div>
-          <a class="tool-item-title" href="${escHtml(c.url)}" target="_blank" rel="noopener">${escHtml(c.title)}</a>
-          <div class="tool-item-snip">${escHtml(c.snippet)}</div>
-        </div>`).join('') || '<div class="muted mono-sm">No archive hits found.</div>';
+      $('ragCitations').innerHTML = cits.map((c, idx) => renderSourceCard(c, `[${idx + 1}] `, `sim ${Number(c.score || 0).toFixed(2)}`)).join('')
+        || '<div class="muted mono-sm">No supporting archive sources matched this query.</div>';
     } catch (_) {
       $('ragAnswer').textContent = 'RAG request failed.';
     }
   });
+
+  function renderSourceCard(c, prefix = '', extraStat = '') {
+    const pubTxt = c.published_at ? `Pub: ${escHtml(c.published_at)}` : 'Pub: n.d.';
+    const retTxt = c.fetched_iso ? `Ret: ${escHtml(c.fetched_iso)}` : '';
+    const licTxt = c.license ? `Lic: ${escHtml(c.license)}` : '';
+    const hashTxt = c.content_hash ? `sha256:${escHtml(c.content_hash)}` : '';
+    const bodyTxt = c.snippet || c.summary || '';
+    return `
+      <div class="tool-item">
+        <div class="tool-item-head">
+          <span style="color:${SRC_COLORS[c.source] || 'var(--acc)'}">${prefix}${escHtml(c.source)}</span>
+          <span class="muted">${extraStat ? `${escHtml(extraStat)} · ` : ''}q=${Number(c.quality || 0).toFixed(2)}</span>
+        </div>
+        <a class="tool-item-title" href="${escHtml(c.url)}" target="_blank" rel="noopener">${escHtml(c.title)}</a>
+        <div class="tool-item-snip">${escHtml(bodyTxt)}</div>
+        <div class="attr-row">
+          <span>${pubTxt}</span>
+          ${retTxt ? `<span>${retTxt}</span>` : ''}
+          ${licTxt ? `<span>${licTxt}</span>` : ''}
+          ${hashTxt ? `<span>${hashTxt}</span>` : ''}
+          <button type="button" class="btn-xs" style="margin-left:auto" data-remove-url="${escHtml(c.url)}" data-remove-id="${escHtml(c.id ?? '')}" title="Remove from archive &amp; retraining queue">Remove</button>
+        </div>
+      </div>`;
+  }
 
   // Tool 2: Permanent Archive Search & Digest
   async function loadArchiveDigest(topic) {
@@ -2187,15 +2271,8 @@
         `<button type="button" class="chip-btn" data-arch-kw="${escHtml(k.term)}">${escHtml(k.term)} (${k.docs})</button>`
       ).join('');
       const items = res.highlights || [];
-      $('archOutput').innerHTML = items.map((h) => `
-        <div class="tool-item">
-          <div class="tool-item-head">
-            <span style="color:${SRC_COLORS[h.source] || 'var(--acc)'}">${escHtml(h.source)}</span>
-            <span class="muted">${fmtChars(h.chars)} · q=${Number(h.quality || 0).toFixed(2)}</span>
-          </div>
-          <a class="tool-item-title" href="${escHtml(h.url)}" target="_blank" rel="noopener">${escHtml(h.title)}</a>
-          <div class="tool-item-snip">${escHtml(h.summary)}</div>
-        </div>`).join('') || '<div class="muted mono-sm">Archive empty.</div>';
+      $('archOutput').innerHTML = items.map((h) => renderSourceCard(h, '', fmtChars(h.chars))).join('')
+        || '<div class="muted mono-sm">Archive empty.</div>';
     } catch (_) {}
   }
 
@@ -2220,16 +2297,30 @@
     }
     try {
       const hits = await fetch(`/api/archive/search?q=${encodeURIComponent(q)}&limit=10&source=${encodeURIComponent(src)}`).then((r) => r.json());
-      $('archOutput').innerHTML = (hits || []).map((h) => `
-        <div class="tool-item">
-          <div class="tool-item-head">
-            <span style="color:${SRC_COLORS[h.source] || 'var(--acc)'}">${escHtml(h.source)}</span>
-            <span class="muted">score ${Number(h.score || 0).toFixed(2)} · q=${Number(h.quality || 0).toFixed(2)}</span>
-          </div>
-          <a class="tool-item-title" href="${escHtml(h.url)}" target="_blank" rel="noopener">${escHtml(h.title)}</a>
-          <div class="tool-item-snip">${escHtml(h.snippet)}</div>
-        </div>`).join('') || '<div class="muted mono-sm">No matching documents in SQLite archive.</div>';
+      $('archOutput').innerHTML = (hits || []).map((h) => renderSourceCard(h, '', `score ${Number(h.score || 0).toFixed(2)}`)).join('')
+        || '<div class="muted mono-sm">No matching documents in SQLite archive.</div>';
     } catch (_) {}
+  });
+
+  // Responsible Source Removal (deletes from SQLite FTS5 archive, corpus retraining queue, and crawl frontier)
+  document.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-remove-url]');
+    if (!btn) return;
+    const url = btn.dataset.removeUrl || '';
+    const docId = btn.dataset.removeId ? Number(btn.dataset.removeId) : null;
+    btn.disabled = true;
+    btn.textContent = 'Removing…';
+    try {
+      const res = await apiPost('/api/archive/remove', { doc_id: docId, url, block_future: true });
+      if (res && res.ok) {
+        const card = btn.closest('.tool-item');
+        if (card) card.remove();
+        loadArchiveDigest($('archSearchInput')?.value.trim() || '');
+      }
+    } catch (_) {
+      btn.disabled = false;
+      btn.textContent = 'Remove';
+    }
   });
 
   // Tool 3: Perplexity Anomaly Scorer & Exact Lossless Compressor
@@ -2335,6 +2426,263 @@
       runAutocomplete();
     }
   });
+
+  // Benchmark button & Tool 5: BPE vs Char Experimental Comparison
+  $('benchRunBtn')?.addEventListener('click', async () => {
+    const btn = $('benchRunBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiPost('/api/benchmark/run', {});
+      if (res && res.latest) {
+        applyTelemetry({ ...(state.tel || {}), fixed_benchmark: res.latest, regression_alert: res.regression_alert });
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  let bpePoll = null;
+  function renderBpeState(st) {
+    if (!st || !$('bpeStatusBadge')) return;
+    $('bpeStatusBadge').textContent = st.status || 'idle';
+    if ($('bpeAutoChk')) $('bpeAutoChk').checked = Boolean(st.auto_train);
+    if ($('bpeRunBtn')) $('bpeRunBtn').disabled = (st.status === 'running');
+    if ($('bpeStepMeta')) {
+      const lTxt = st.ema_loss != null ? ` · token loss ${Number(st.ema_loss).toFixed(3)}` : '';
+      $('bpeStepMeta').textContent = `step ${fmtNum(st.step || 0)} · vocab ${fmtNum(st.vocab_size || 2048)}${lTxt}`;
+    }
+    if (st.error && $('bpeOutput')) {
+      $('bpeOutput').textContent = `BPE experiment error: ${st.error}`;
+      return;
+    }
+    const c = st.comparison;
+    if (!c || !$('bpeOutput')) return;
+    const bpe = c.bpe || {};
+    const ch = c.char || {};
+    const domKeys = Object.keys(bpe.domains_bpb || {});
+    const domRows = domKeys.map((dom) => {
+      const bv = Number((bpe.domains_bpb || {})[dom] || 0);
+      const cv = Number((ch.domains_bpb || {})[dom] || 0);
+      return `<div class="bench-row" style="grid-template-columns:1.5fr 1fr 1fr .8fr">
+        <span class="bench-dom">${escHtml(dom)}</span>
+        <span class="bench-num">${cv.toFixed(3)} bpb</span>
+        <span class="bench-num">${bv.toFixed(3)} bpb</span>
+        <span class="bench-acc">${bv < cv ? 'BPE' : 'Char'}</span>
+      </div>`;
+    }).join('');
+    $('bpeOutput').innerHTML = `
+      <div class="kpi-strip">
+        <div class="kpi-mini"><div class="kpi-mini-lbl">Char-98 Fixed BPB</div><div class="kpi-mini-val">${Number(ch.bpb || 0).toFixed(3)}</div><div class="mono-sm">step ${fmtNum(c.char_steps || 0)} · ${fmtNum(ch.params || 0)}p</div></div>
+        <div class="kpi-mini"><div class="kpi-mini-lbl">BPE-2048 Fixed BPB</div><div class="kpi-mini-val" style="color:var(--acc)">${Number(bpe.bpb || 0).toFixed(3)}</div><div class="mono-sm">step ${fmtNum(c.bpe_steps || 0)} · ${fmtNum(bpe.params || 0)}p</div></div>
+        <div class="kpi-mini"><div class="kpi-mini-lbl">Token Compression</div><div class="kpi-mini-val">${Number(bpe.chars_per_token || 1).toFixed(2)}×</div><div class="mono-sm">chars/token vs 1.0×</div></div>
+        <div class="kpi-mini"><div class="kpi-mini-lbl">Lower BPB Winner</div><div class="kpi-mini-val" style="font-size:12px">${escHtml(c.winner_bpb || '--')}</div><div class="mono-sm">Δ ${Number(c.bpb_diff || 0).toFixed(3)} bpb</div></div>
+      </div>
+      <div class="bench-table" style="margin-bottom:8px">
+        <div class="bench-head" style="grid-template-columns:1.5fr 1fr 1fr .8fr"><span>Fixed Domain</span><span style="text-align:right">Char-98 BPB</span><span style="text-align:right">BPE-2048 BPB</span><span style="text-align:right">Lead</span></div>
+        ${domRows}
+      </div>
+      <div class="mono-sm" style="color:var(--t2)"><strong>BPE sample:</strong> ${escHtml(c.bpe_sample || '')}</div>
+      <div class="mono-sm" style="color:var(--t3);margin-top:3px"><strong>Char sample:</strong> ${escHtml(c.char_sample || '')}</div>`;
+  }
+
+  function pollBpeUntilDone() {
+    if (bpePoll) return;
+    bpePoll = setInterval(async () => {
+      try {
+        const res = await fetch('/api/experiment/bpe/state').then((r) => r.json());
+        renderBpeState(res);
+        if (res.status !== 'running') {
+          clearInterval(bpePoll);
+          bpePoll = null;
+        }
+      } catch (_) {}
+    }, 1500);
+  }
+
+  $('bpeRunBtn')?.addEventListener('click', async () => {
+    if ($('bpeStatusBadge')) $('bpeStatusBadge').textContent = 'running';
+    if ($('bpeRunBtn')) $('bpeRunBtn').disabled = true;
+    await apiPost('/api/experiment/bpe/run', { steps: 35 });
+    pollBpeUntilDone();
+  });
+
+  $('bpeAutoChk')?.addEventListener('change', async (e) => {
+    const res = await apiPost('/api/experiment/bpe/auto', { enabled: e.target.checked });
+    renderBpeState(res);
+  });
+
+  $('selfCrawlForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const q = $('selfCrawlInp')?.value.trim() || '';
+    if (!q) return;
+    $('selfCrawlInp').value = '';
+    $('selfCrawlerSummary').textContent = `Queued "${q}" for robots.txt-compliant internet crawl…`;
+    await apiPost('/api/crawl', { query: q });
+  });
+
+  $('selfFetchNowBtn')?.addEventListener('click', () => {
+    apiPost('/api/control', { action: 'fetch_now' });
+  });
+
+  $('selfResetRunBtn')?.addEventListener('click', () => {
+    apiPost('/api/control', { action: 'reset_crawl_run' });
+  });
+
+  // Load initial Research Assistant digest, autocomplete, and BPE state since it is default primary tab
+  function renderGeminiState(g) {
+    if (!g || !$('gemStatusBadge')) return;
+    if (g.configured) {
+      $('gemStatusBadge').className = 'ev-badge strong';
+      $('gemStatusBadge').textContent = `Connected (${g.source || 'env'})`;
+    } else {
+      $('gemStatusBadge').className = 'ev-badge weak';
+      $('gemStatusBadge').textContent = 'API key needed';
+    }
+    if ($('gemModelSel') && g.model) {
+      $('gemModelSel').value = g.model;
+    }
+    if ($('gemMeta')) {
+      $('gemMeta').textContent = `${g.model || 'gemini-2.5-flash'} · ${g.total_queries || 0} queries · ${g.total_tool_calls || 0} WebNet tool calls`;
+    }
+  }
+
+  $('gemConfigForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const key = $('gemKeyInput')?.value.trim() || '';
+    const model = $('gemModelSel')?.value || 'gemini-2.5-flash';
+    const res = await apiPost('/api/gemini/config', { api_key: key, model, persist_env: true });
+    if ($('gemKeyInput')) $('gemKeyInput').value = '';
+    renderGeminiState(res);
+  });
+
+  $('gemPresets')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-gem]');
+    if (!btn) return;
+    $('gemAskInput').value = btn.dataset.gem || '';
+    $('gemAskForm').dispatchEvent(new Event('submit'));
+  });
+
+  $('gemAskForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const prompt = $('gemAskInput')?.value.trim() || '';
+    const model = $('gemModelSel')?.value || 'gemini-2.5-flash';
+    if (!prompt) return;
+    if ($('gemAskBtn')) $('gemAskBtn').disabled = true;
+    $('gemAnswer').innerHTML = '<span class="muted">Google Gemini is calling WebNet v2 tools…</span>';
+    $('gemTrace').innerHTML = '';
+    try {
+      const res = await apiPost('/api/gemini/ask', { prompt, model });
+      if (!res.ok) {
+        $('gemAnswer').textContent = res.error || 'Gemini call failed.';
+      } else {
+        $('gemAnswer').textContent = res.answer || 'Done.';
+      }
+      const trace = res.tool_trace || [];
+      $('gemTrace').innerHTML = trace.map((t, i) => `
+        <div class="tool-item">
+          <div class="tool-item-head">
+            <span style="color:var(--acc)">Tool #${i + 1}: ${escHtml(t.tool)}(${escHtml(JSON.stringify(t.args || {}))})</span>
+            <span class="muted">${t.ms} ms</span>
+          </div>
+          <div class="tool-item-snip mono">${escHtml(t.preview || '')}</div>
+        </div>`).join('');
+      fetch('/api/gemini/state').then((r) => r.json()).then(renderGeminiState).catch(() => {});
+    } catch (_) {
+      $('gemAnswer').textContent = 'Request to /api/gemini/ask failed.';
+    } finally {
+      if ($('gemAskBtn')) $('gemAskBtn').disabled = false;
+    }
+  });
+
+  function renderGrokState(gr) {
+    if (!gr || !$('grokStatusBadge')) return;
+    const st = gr.status || 'idle';
+    const clsMap = {
+      ready: 'strong',
+      running: 'moderate',
+      idle: gr.configured ? 'moderate' : 'weak',
+      needs_credits: 'weak',
+      error: 'weak',
+    };
+    $('grokStatusBadge').className = `ev-badge ${clsMap[st] || 'moderate'}`;
+    $('grokStatusBadge').textContent = st === 'needs_credits'
+      ? 'needs xAI credits'
+      : (st === 'idle' && gr.configured ? `ready (${gr.source || 'env'})` : st);
+    if ($('grokModelSel') && gr.model) $('grokModelSel').value = gr.model;
+    if ($('grokAutoChk')) $('grokAutoChk').checked = Boolean(gr.auto_train);
+    if ($('grokTrainBtn')) $('grokTrainBtn').disabled = (st === 'running');
+    if ($('grokCycleMeta')) {
+      $('grokCycleMeta').textContent = `${gr.cycles_completed || 0} cycles · ${gr.lessons_injected || 0} lessons`;
+    }
+    if (gr.error && $('grokAnswer') && st !== 'ready') {
+      $('grokAnswer').textContent = gr.error;
+    }
+  }
+
+  $('grokConfigForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const api_key = $('grokKeyInput')?.value.trim() || '';
+    const model = $('grokModelSel')?.value || 'grok-3-mini';
+    const res = await apiPost('/api/grok/config', { api_key, model, persist_env: true });
+    if ($('grokKeyInput')) $('grokKeyInput').value = '';
+    renderGrokState(res);
+  });
+
+  $('grokAutoChk')?.addEventListener('change', async (e) => {
+    const res = await apiPost('/api/grok/auto', { enabled: e.target.checked });
+    renderGrokState(res);
+  });
+
+  function renderGrokResult(res) {
+    if (!res) return;
+    if (res.state) renderGrokState(res.state);
+    $('grokAnswer').textContent = res.ok ? (res.answer || 'Completed.') : (res.error || 'Grok error.');
+    const trace = res.tool_trace || [];
+    $('grokTrace').innerHTML = trace.map((t, i) => `
+      <div class="tool-item">
+        <div class="tool-item-head">
+          <span style="color:var(--acc)">Grok Tool #${i + 1}: ${escHtml(t.tool)}(${escHtml(JSON.stringify(t.args || {}))})</span>
+          <span class="muted">${t.ms} ms</span>
+        </div>
+        <div class="tool-item-snip mono">${escHtml(t.preview || '')}</div>
+      </div>`).join('');
+  }
+
+  $('grokTrainBtn')?.addEventListener('click', async () => {
+    const model = $('grokModelSel')?.value || 'grok-3-mini';
+    $('grokTrainBtn').disabled = true;
+    $('grokAnswer').innerHTML = '<span class="muted">Running Grok autonomous diagnostics &amp; training cycle…</span>';
+    $('grokTrace').innerHTML = '';
+    try {
+      const res = await apiPost('/api/grok/train', { model });
+      renderGrokResult(res);
+    } finally {
+      $('grokTrainBtn').disabled = false;
+    }
+  });
+
+  $('grokAskForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const prompt = $('grokAskInput')?.value.trim() || '';
+    const model = $('grokModelSel')?.value || 'grok-3-mini';
+    if (!prompt) return;
+    $('grokAskBtn').disabled = true;
+    $('grokAnswer').innerHTML = '<span class="muted">xAI Grok is operating WebNet tools…</span>';
+    $('grokTrace').innerHTML = '';
+    try {
+      const res = await apiPost('/api/grok/ask', { prompt, model });
+      renderGrokResult(res);
+    } finally {
+      $('grokAskBtn').disabled = false;
+    }
+  });
+
+  digestLoadedOnce = true;
+  loadArchiveDigest('');
+  runAutocomplete();
+  fetch('/api/experiment/bpe/state').then((r) => r.json()).then(renderBpeState).catch(() => {});
+  fetch('/api/gemini/state').then((r) => r.json()).then(renderGeminiState).catch(() => {});
+  fetch('/api/grok/state').then((r) => r.json()).then(renderGrokState).catch(() => {});
 
   fetch('/api/state')
     .then((r) => r.json())

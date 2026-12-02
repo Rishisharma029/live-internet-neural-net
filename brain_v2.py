@@ -571,6 +571,7 @@ DOMAIN_MAP = {
     "user-url":      "Literature",
     "local":         "Code & Tech",
     "web":           "Encyclopedia",
+    "grok-teacher":  "Science & AI",
 }
 
 
@@ -591,6 +592,8 @@ class WebDocument:
     shingles:      frozenset[str] = field(default_factory=frozenset, repr=False)
     times_sampled: int   = 0
     is_val_only:   bool  = False
+    published_at:  str   = ""
+    license_name:  str   = ""
 
     def summary(self) -> dict:
         return {
@@ -601,6 +604,9 @@ class WebDocument:
             "source":        self.source,
             "chars":         len(self.text),
             "fetched_at":    self.fetched_at,
+            "published_at":  self.published_at,
+            "license":       self.license_name or "Unknown / Attribution-Required",
+            "content_hash":  self.content_hash[:16],
             "times_sampled": self.times_sampled,
             "quality":       self.quality,
             "q_detail":      self.q_detail,
@@ -626,12 +632,76 @@ class WebCorpus:
         self.rejected_quality    = 0
         self.rejected_dup        = 0
         self._archive            = None
+        self._benchmark_hashes: set[str] = set()
+        self._benchmark_urls: set[str]   = set()
+        self._domain_boosts: dict[str, float] = {
+            "Science & AI": 1.0,
+            "Encyclopedia": 1.0,
+            "Code & Tech": 1.0,
+            "Literature": 1.0,
+        }
+
+    def set_domain_boosts(self, domain_rows: list[dict]) -> dict[str, float]:
+        """Boost training sampling frequency toward lagging benchmark domains."""
+        losses = [float(r["loss"]) for r in domain_rows if r.get("loss") is not None]
+        if not losses:
+            return dict(self._domain_boosts)
+        best = min(losses)
+        with self.lock:
+            for r in domain_rows:
+                dom = r.get("domain")
+                lv = r.get("loss")
+                if dom and lv is not None:
+                    gap = max(0.0, float(lv) - best)
+                    self._domain_boosts[dom] = round(min(2.6, 1.0 + gap * 1.9), 2)
+            return dict(self._domain_boosts)
 
     def set_archive(self, archive) -> None:
         self._archive = archive
 
+    def set_benchmark_exclusions(self, hashes: set[str], urls: set[str]) -> None:
+        with self.lock:
+            self._benchmark_hashes = set(hashes)
+            self._benchmark_urls = set(urls)
+
+    def is_blocked(self, url: str) -> bool:
+        if url in self._benchmark_urls or _normalize_url(url) in self._benchmark_urls:
+            return True
+        if self._archive is not None and hasattr(self._archive, "is_blocked"):
+            return bool(self._archive.is_blocked(url))
+        return False
+
+    def remove_source(self, url: str | None = None, domain: str | None = None) -> int:
+        """Immediately remove matching document(s) from active corpus & retraining queue."""
+        dom_low = domain.lower().strip() if domain else ""
+        u_norm = _normalize_url(url) if url else ""
+        removed = 0
+        with self.lock:
+            kept: deque[WebDocument] = deque(maxlen=self.docs.maxlen)
+            for d in self.docs:
+                match = False
+                if url and (d.url == url or _normalize_url(d.url) == u_norm):
+                    match = True
+                if dom_low and d.domain.lower() == dom_low:
+                    match = True
+                if match:
+                    removed += 1
+                    self.visited_urls.discard(d.url)
+                    self.visited_urls.discard(_normalize_url(d.url))
+                    self._seen_hashes.discard(d.content_hash)
+                else:
+                    kept.append(d)
+            self.docs = kept
+        return removed
+
     def add_document(
-        self, url: str, title: str, source: str, raw_text: str
+        self,
+        url: str,
+        title: str,
+        source: str,
+        raw_text: str,
+        published_at: str = "",
+        license_name: str = "",
     ) -> WebDocument | None:
         text = clean_text(raw_text)
         qb   = quality_breakdown(text)
@@ -654,6 +724,10 @@ class WebCorpus:
         norm_url = _normalize_url(url)
         digest, shingles = _text_fingerprint(text)
         domain = urlparse(url).netloc or source
+        if self.is_blocked(url) or digest in self._benchmark_hashes:
+            with self.lock:
+                self.rejected_dup += 1
+            return None
         # Strict validation isolation: ~1 in 7 long docs goes 100% to held-out validation only,
         # while remaining long docs use a non-overlapping tail slice so every domain is covered.
         is_val_only = len(ids) >= 700 and (int(digest[:8], 16) % 7 == 0)
@@ -691,6 +765,8 @@ class WebCorpus:
                 fetched_at=time.time(), quality=q, q_detail=qb,
                 content_hash=digest, shingles=shingles,
                 is_val_only=is_val_only,
+                published_at=str(published_at or "")[:40],
+                license_name=str(license_name or "")[:80],
             )
             self.next_id += 1
             self.docs.append(doc)
@@ -712,6 +788,7 @@ class WebCorpus:
                     url=doc.url, domain=doc.domain, title=doc.title,
                     source=doc.source, text=doc.text, quality=doc.quality,
                     content_hash=doc.content_hash, fetched_at=doc.fetched_at,
+                    published_at=doc.published_at, license_name=doc.license_name,
                 )
             except Exception:
                 pass
@@ -733,8 +810,14 @@ class WebCorpus:
         primary = docs_list[-1]
         recent  = docs_list[-min(6, len(docs_list)):]
 
-        # Quality + anti-oversampling curriculum weights
-        weights = [d.quality / math.sqrt(1.0 + 0.12 * d.times_sampled) for d in docs_list]
+        # Quality + anti-oversampling + benchmark-guided domain balance curriculum weights
+        with self.lock:
+            dom_boosts = dict(self._domain_boosts)
+        weights = [
+            (d.quality * dom_boosts.get(DOMAIN_MAP.get(d.source, "Encyclopedia"), 1.0))
+            / math.sqrt(1.0 + 0.12 * d.times_sampled)
+            for d in docs_list
+        ]
         total_w = sum(weights) or 1.0
         probs   = [w / total_w for w in weights]
         sampled_docs: list[WebDocument] = []
@@ -908,6 +991,8 @@ class WebCorpus:
                         "q_detail": d.q_detail,
                         "times_sampled": d.times_sampled,
                         "is_val_only": d.is_val_only,
+                        "published_at": d.published_at,
+                        "license_name": d.license_name,
                     }
                     for d in self.docs
                 ],
@@ -958,6 +1043,8 @@ class WebCorpus:
                     content_hash=digest, shingles=shingles,
                     times_sampled=int(raw.get("times_sampled", 0)),
                     is_val_only=is_val_only,
+                    published_at=str(raw.get("published_at", "")),
+                    license_name=str(raw.get("license_name", "")),
                 ))
 
 
@@ -967,10 +1054,11 @@ class WebCorpus:
 
 @dataclass
 class LiveTrainerV2:
-    corpus:  WebCorpus
-    crawler: object   # CuratedCrawler from curated.py
-    model:   InternetNetV2 = field(default_factory=InternetNetV2)
-    lock:    threading.Lock = field(default_factory=threading.Lock)
+    corpus:    WebCorpus
+    crawler:   object   # CuratedCrawler from curated.py
+    model:     InternetNetV2 = field(default_factory=InternetNetV2)
+    lock:      threading.Lock = field(default_factory=threading.Lock)
+    benchmark: object | None = None  # FixedBenchmarkSuite from benchmark_eval.py
 
     @staticmethod
     def _make_optimizer(model: InternetNetV2, lr: float) -> torch.optim.AdamW:
@@ -1022,6 +1110,11 @@ class LiveTrainerV2:
         self.val_loss: float | None = None
         self.best_val_loss: float | None = None
         self.val_metrics: dict | None = None
+        self.fixed_benchmark: dict | None = None
+        self.regression_alert: dict = {"active": False, "severity": "ok", "message": "Benchmark stable"}
+        if self.benchmark is not None:
+            bh, bu = self.benchmark.exclusion_sets()
+            self.corpus.set_benchmark_exclusions(bh, bu)
         self.last_step_ms   = 0.0
         self.ema_tok_s      = 0.0
         self.last_raw_grad_norm = 0.0
@@ -1059,6 +1152,7 @@ class LiveTrainerV2:
             "val_loss":       self.val_loss,
             "best_val_loss":  self.best_val_loss,
             "val_metrics":    self.val_metrics,
+            "benchmark":      self.benchmark.export_state() if self.benchmark is not None else None,
             "lr":             self.lr,
             "lr_scale":       self.lr_scale,
             "ema_grad_norm":  self.ema_grad_norm,
@@ -1148,6 +1242,19 @@ class LiveTrainerV2:
                 self.val_loss       = data.get("val_loss")
                 self.best_val_loss  = data.get("best_val_loss", self.val_loss)
                 self.val_metrics    = data.get("val_metrics")
+                if self.benchmark is not None and data.get("benchmark"):
+                    self.benchmark.load_state(data["benchmark"])
+                    self.fixed_benchmark = self.benchmark.latest_result
+                    self.regression_alert = self.benchmark.latest_alert
+                    if self.fixed_benchmark and self.fixed_benchmark.get("domains"):
+                        doms = self.fixed_benchmark["domains"]
+                        self.corpus.set_domain_boosts(doms)
+                        if hasattr(self.crawler, "set_domain_boosts"):
+                            self.crawler.set_domain_boosts(doms)
+                with self._eval_lock:
+                    for n, p in self._eval_model.named_parameters():
+                        if n in self.ema.shadow:
+                            p.data.copy_(self.ema.shadow[n])
                 self.lr_scale       = float(data.get("lr_scale", 1.0))
                 self.lr             = float(data.get("lr", cosine_lr(self.step) * self.lr_scale))
                 self.ema_grad_norm  = float(data.get("ema_grad_norm", 0.0))
@@ -1254,16 +1361,36 @@ class LiveTrainerV2:
                         if n in ema_snap:
                             p.data.copy_(ema_snap[n])
                     res = self.corpus.compute_val_metrics(self._eval_model, self.ctx_len)
-                if res is not None and self._reset_gen == gen:
-                    self.val_metrics = res
-                    self.val_loss = res["val_loss"]
-                    if self.best_val_loss is None or res["val_loss"] < self.best_val_loss:
-                        self.best_val_loss = res["val_loss"]
-                        if self.best_checkpoint_path:
-                            try:
-                                self.save_checkpoint(self.best_checkpoint_path, mark_saved=False)
-                            except Exception:
-                                pass
+                    bench_res = (
+                        self.benchmark.evaluate_char_model(
+                            self._eval_model, encode, self.ctx_len, step=self.step
+                        )
+                        if self.benchmark is not None
+                        else None
+                    )
+                if self._reset_gen == gen:
+                    if bench_res is not None:
+                        self.fixed_benchmark = bench_res
+                        self.regression_alert = bench_res.get("regression", self.regression_alert)
+                        doms = bench_res.get("domains") or []
+                        if doms:
+                            self.corpus.set_domain_boosts(doms)
+                            if hasattr(self.crawler, "set_domain_boosts"):
+                                self.crawler.set_domain_boosts(doms)
+                        if self.regression_alert.get("active") and self.regression_alert.get("severity") == "critical":
+                            self.set_lr_scale(max(0.4, round(self.lr_scale * 0.85, 2)))
+                    if res is not None:
+                        self.val_metrics = res
+                        self.val_loss = res["val_loss"]
+                        # Only update best checkpoint when NOT regressing on the fixed benchmark
+                        is_reg = bool(self.regression_alert.get("active"))
+                        if not is_reg and (self.best_val_loss is None or res["val_loss"] < self.best_val_loss):
+                            self.best_val_loss = res["val_loss"]
+                            if self.best_checkpoint_path:
+                                try:
+                                    self.save_checkpoint(self.best_checkpoint_path, mark_saved=False)
+                                except Exception:
+                                    pass
             finally:
                 self._val_inflight = False
 
@@ -1282,7 +1409,12 @@ class LiveTrainerV2:
                 self._step_evt.clear()
 
             now     = time.perf_counter()
-            capture = single or self.speed_mode in ("step", "slow") or (now - last_tel_time >= 0.08)
+            if single or self.speed_mode in ("step", "slow"):
+                capture = True
+            elif self.speed_mode == "turbo":
+                capture = (now - last_tel_time) >= 4.0
+            else:
+                capture = (now - last_tel_time) >= 1.5
             phase_delay = self._phase_pause(single) if capture else 0.0
             tel     = self.train_one_step(capture_telemetry=capture, phase_delay=phase_delay)
 
@@ -1290,7 +1422,7 @@ class LiveTrainerV2:
                 self.latest_telemetry = tel
                 if capture:
                     last_tel_time = now
-                if self.step >= 15 and (self.val_loss is None or self.step - last_val_step >= 25):
+                if self.step >= 15 and (self.val_loss is None or self.fixed_benchmark is None or self.step - last_val_step >= 25):
                     self._trigger_eval_async()
                     last_val_step = self.step
                 if self.checkpoint_path and (
@@ -1331,7 +1463,6 @@ class LiveTrainerV2:
             return None
 
         x, y, doc = sample
-        t_total = time.perf_counter()
         gen = self._reset_gen
         emit_phases = capture_telemetry and phase_delay > 0.0
 
@@ -1481,6 +1612,20 @@ class LiveTrainerV2:
                 threading.Thread(target=_run_milestone_gen, daemon=True).start()
 
             if not capture_telemetry:
+                if self.latest_telemetry is not None:
+                    self.telemetry_seq += 1
+                    self.latest_telemetry["seq"] = self.telemetry_seq
+                    self.latest_telemetry["step"] = self.step
+                    self.latest_telemetry["tokens_seen"] = self.tokens_seen
+                    self.latest_telemetry["loss"] = round(self.ema_loss, 4)
+                    self.latest_telemetry["ema_loss"] = round(self.ema_loss, 4)
+                    self.latest_telemetry["bpc"] = round(self.ema_loss / math.log(2), 3)
+                    self.latest_telemetry["perplexity"] = round(math.exp(min(self.ema_loss, 10.0)), 2)
+                    self.latest_telemetry["ema_acc"] = round(self.ema_acc * 100.0, 1)
+                    self.latest_telemetry["lr"] = round(self.lr, 7)
+                    self.latest_telemetry["step_ms"] = round(step_ms, 2)
+                    self.latest_telemetry["tok_per_sec"] = round(self.ema_tok_s, 0)
+                    self.latest_telemetry["loss_history"] = list(self.loss_history)
                 return None
 
             final_phase = "update" if emit_phases else "live"
@@ -1726,6 +1871,9 @@ class LiveTrainerV2:
             "val_loss":      self.val_loss,
             "best_val_loss": self.best_val_loss,
             "val_metrics":   self.val_metrics,
+            "fixed_benchmark":  self.fixed_benchmark,
+            "regression_alert": self.regression_alert,
+            "domain_boosts":    dict(self.corpus._domain_boosts),
             "initial_loss":  round(self.initial_loss or cur_loss, 4),
             "perplexity":    round(math.exp(min(ema_display, 10.0)), 2),
             "acc":           round(cur_acc * 100.0, 1),

@@ -317,39 +317,72 @@ class LiveLoRAEngine:
         if not q:
             return {"ok": False, "error": "Enter a question."}
 
-        hits = self.archive.search(q, limit=top_k)
+        hits = self.archive.search(q, limit=max(top_k, 4), strict=True)
         if not hits:
             return {
                 "ok": True,
-                "answer": "No matching documents are in the SQLite archive yet. Wait for crawling or ingest a topic/folder first.",
+                "sufficient_evidence": False,
+                "evidence_level": "none",
+                "answer": (
+                    f"Insufficient evidence: the archive does not contain documents matching \"{q}\". "
+                    "Use the crawl input or local folder indexer to add sources on this topic first."
+                ),
                 "citations": [],
-                "model_used": "archive-only",
+                "model_used": "archive-evidence-check",
             }
 
+        best_sim = max(float(h.get("sim", 0.0)) for h in hits)
+        sufficient = best_sim >= 0.075
+        if not sufficient:
+            return {
+                "ok": True,
+                "sufficient_evidence": False,
+                "evidence_level": "weak",
+                "best_similarity": round(best_sim, 3),
+                "answer": (
+                    f"Insufficient strong evidence in the archive for \"{q}\" "
+                    f"(highest lexical similarity {best_sim:.2f} < 0.08 threshold). "
+                    "Weakly matching archive entries are listed below, or you can crawl a specific topic/URL."
+                ),
+                "citations": hits[:top_k],
+                "model_used": "archive-evidence-check",
+            }
+
+        hits = hits[:top_k]
         # Check model readiness cleanly
         with self._lock:
             if self.model is None or self.tokenizer is None:
+                bullets = []
+                for idx, h in enumerate(hits, start=1):
+                    date_lbl = h.get("published_at") or h.get("fetched_iso") or "date unknown"
+                    bullets.append(
+                        f"[{idx}] {h['title'][:100]} ({h['source']}, {date_lbl}): {h['snippet'][:240]}"
+                    )
                 return {
                     "ok": True,
+                    "sufficient_evidence": True,
+                    "evidence_level": "strong" if best_sim >= 0.18 else "moderate",
+                    "best_similarity": round(best_sim, 3),
                     "answer": (
-                        "Retrieved top matching sources from your permanent SQLite archive below. "
-                        "Click 'Load SmolLM2-135M' above to synthesize full natural-language answers using your LoRA-adapted local model."
+                        "Evidence found across archived sources (load SmolLM2-135M for abstractive synthesis):\n\n"
+                        + "\n\n".join(bullets)
                     ),
                     "citations": hits,
-                    "model_used": "retrieval-only (SmolLM2 unloaded)",
+                    "model_used": "FTS5 + TF-IDF Extractive (SmolLM2 unloaded)",
                 }
 
             t0 = time.perf_counter()
             context_blocks = "\n\n".join(
-                f"[{i+1}] ({h['source']}) {h['title'][:110]}\n{h['snippet'][:480]}"
+                f"[{i+1}] ({h['source']} · {h.get('published_at') or h.get('fetched_iso') or 'n.d.'}) {h['title'][:110]}\n{h['snippet'][:480]}"
                 for i, h in enumerate(hits[:4])
             )
             messages = [
                 {
                     "role": "system",
                     "content": (
-                        "Summarize clearly what the numbered sources below say to answer the user's question. "
-                        "Cite source numbers like [1], [2]. Stay faithful to the provided snippets."
+                        "Answer the user's question ONLY using the numbered sources below. "
+                        "Cite source numbers like [1], [2]. If the provided sources do not contain "
+                        "enough evidence to answer reliably, say clearly that the archive lacks sufficient evidence."
                     ),
                 },
                 {
@@ -380,6 +413,9 @@ class LiveLoRAEngine:
 
         return {
             "ok": True,
+            "sufficient_evidence": True,
+            "evidence_level": "strong" if best_sim >= 0.18 else "moderate",
+            "best_similarity": round(best_sim, 3),
             "answer": answer or "(Empty generation — try rephrasing or loading more context.)",
             "citations": hits,
             "model_used": f"SmolLM2-135M + LoRA (step {self.step})",

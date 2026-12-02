@@ -8,13 +8,14 @@ search + TF-IDF reranking for RAG, and builds topic digests.
 
 from __future__ import annotations
 
-import math
 import re
 import sqlite3
 import threading
 import time
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -57,7 +58,26 @@ class KnowledgeArchive:
                     chars INTEGER NOT NULL,
                     quality REAL NOT NULL,
                     content_hash TEXT,
-                    fetched_at REAL NOT NULL
+                    fetched_at REAL NOT NULL,
+                    published_at TEXT NOT NULL DEFAULT '',
+                    license TEXT NOT NULL DEFAULT ''
+                );
+                """
+            )
+            # Migrate existing schemas cleanly without losing archived documents
+            cols = {r[1] for r in cur.execute("PRAGMA table_info(documents)").fetchall()}
+            if "published_at" not in cols:
+                cur.execute("ALTER TABLE documents ADD COLUMN published_at TEXT NOT NULL DEFAULT '';")
+            if "license" not in cols:
+                cur.execute("ALTER TABLE documents ADD COLUMN license TEXT NOT NULL DEFAULT '';")
+
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS blocked_sources (
+                    pattern TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    blocked_at REAL NOT NULL
                 );
                 """
             )
@@ -90,6 +110,84 @@ class KnowledgeArchive:
             )
             self._conn.commit()
 
+    def is_blocked(self, url: str) -> bool:
+        if not url:
+            return False
+        dom = urlparse(url).netloc.lower()
+        with self._lock:
+            cur = self._conn.cursor()
+            row = cur.execute(
+                "SELECT 1 FROM blocked_sources WHERE pattern = ? OR pattern = ? LIMIT 1",
+                (url.strip(), dom),
+            ).fetchone()
+            return row is not None
+
+    def list_blocked(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT pattern, kind, reason, blocked_at FROM blocked_sources ORDER BY blocked_at DESC LIMIT 200"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def unblock_source(self, pattern: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM blocked_sources WHERE pattern = ?", (pattern.strip(),))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def remove_source(
+        self,
+        doc_id: int | None = None,
+        url: str | None = None,
+        domain: str | None = None,
+        block_future: bool = True,
+        reason: str = "removed by user",
+    ) -> dict:
+        removed_urls: list[str] = []
+        blocked_pattern = ""
+        with self._lock:
+            cur = self._conn.cursor()
+            if doc_id is not None and not url and not domain:
+                row = cur.execute("SELECT url, domain FROM documents WHERE id = ?", (int(doc_id),)).fetchone()
+                if row:
+                    url = row["url"]
+            if domain:
+                dom = domain.lower().strip()
+                rows = cur.execute("SELECT url FROM documents WHERE LOWER(domain) = ?", (dom,)).fetchall()
+                removed_urls = [r["url"] for r in rows]
+                cur.execute("DELETE FROM documents WHERE LOWER(domain) = ?", (dom,))
+                deleted = cur.rowcount
+                if block_future:
+                    blocked_pattern = dom
+                    cur.execute(
+                        "INSERT OR REPLACE INTO blocked_sources (pattern, kind, reason, blocked_at) VALUES (?, 'domain', ?, ?)",
+                        (dom, reason[:120], time.time()),
+                    )
+            elif url:
+                u = url.strip()
+                rows = cur.execute("SELECT url FROM documents WHERE url = ?", (u,)).fetchall()
+                removed_urls = [r["url"] for r in rows] or [u]
+                cur.execute("DELETE FROM documents WHERE url = ?", (u,))
+                deleted = cur.rowcount
+                if block_future:
+                    blocked_pattern = u
+                    cur.execute(
+                        "INSERT OR REPLACE INTO blocked_sources (pattern, kind, reason, blocked_at) VALUES (?, 'url', ?, ?)",
+                        (u, reason[:120], time.time()),
+                    )
+            elif doc_id is not None:
+                cur.execute("DELETE FROM documents WHERE id = ?", (int(doc_id),))
+                deleted = cur.rowcount
+            else:
+                return {"ok": False, "error": "Provide doc_id, url, or domain."}
+            self._conn.commit()
+        return {
+            "ok": True,
+            "deleted_count": int(deleted),
+            "removed_urls": removed_urls,
+            "blocked_pattern": blocked_pattern,
+        }
+
     def upsert_document(
         self,
         url: str,
@@ -100,17 +198,30 @@ class KnowledgeArchive:
         quality: float,
         content_hash: str,
         fetched_at: float,
+        published_at: str = "",
+        license_name: str = "",
     ) -> bool:
+        dom = (domain or urlparse(url).netloc or source).lower()
         with self._lock:
             try:
                 cur = self._conn.cursor()
+                blk = cur.execute(
+                    "SELECT 1 FROM blocked_sources WHERE pattern = ? OR pattern = ? LIMIT 1",
+                    (url, dom),
+                ).fetchone()
+                if blk is not None:
+                    return False
                 cur.execute(
                     """
                     INSERT OR IGNORE INTO documents
-                        (url, domain, title, source, text, chars, quality, content_hash, fetched_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        (url, domain, title, source, text, chars, quality, content_hash, fetched_at, published_at, license)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (url, domain, title, source, text, len(text), float(quality), content_hash, float(fetched_at)),
+                    (
+                        url, dom, title, source, text, len(text), float(quality),
+                        content_hash, float(fetched_at), str(published_at or "")[:40],
+                        str(license_name or "")[:80],
+                    ),
                 )
                 inserted = cur.rowcount > 0
                 self._conn.commit()
@@ -130,6 +241,8 @@ class KnowledgeArchive:
                 quality=d.quality,
                 content_hash=getattr(d, "content_hash", ""),
                 fetched_at=d.fetched_at,
+                published_at=getattr(d, "published_at", ""),
+                license_name=getattr(d, "license_name", ""),
             ):
                 added += 1
         return added
@@ -190,7 +303,7 @@ class KnowledgeArchive:
             snippet = snippet + "..."
         return snippet
 
-    def search(self, query: str, limit: int = 8, source: str | None = None) -> list[dict]:
+    def search(self, query: str, limit: int = 8, source: str | None = None, strict: bool = False) -> list[dict]:
         terms = [t for t in re.findall(r"[a-zA-Z0-9]{2,}", query.lower()) if len(t) >= 2]
         candidates: list[dict] = []
         with self._lock:
@@ -198,8 +311,8 @@ class KnowledgeArchive:
             if terms:
                 fts_q = " OR ".join(f'"{t}"' for t in terms[:10])
                 sql = (
-                    "SELECT d.id, d.url, d.domain, d.title, d.source, d.text, d.chars, d.quality, d.fetched_at, "
-                    "bm25(docs_fts) AS rank "
+                    "SELECT d.id, d.url, d.domain, d.title, d.source, d.text, d.chars, d.quality, "
+                    "d.content_hash, d.fetched_at, d.published_at, d.license, bm25(docs_fts) AS rank "
                     "FROM docs_fts JOIN documents d ON docs_fts.rowid = d.id "
                     "WHERE docs_fts MATCH ? "
                 )
@@ -213,8 +326,11 @@ class KnowledgeArchive:
                     candidates = [dict(r) for r in cur.execute(sql, params).fetchall()]
                 except sqlite3.Error:
                     candidates = []
-            if not candidates:
-                sql = "SELECT id, url, domain, title, source, text, chars, quality, fetched_at FROM documents "
+            if not candidates and not strict:
+                sql = (
+                    "SELECT id, url, domain, title, source, text, chars, quality, "
+                    "content_hash, fetched_at, published_at, license FROM documents "
+                )
                 params = []
                 if source:
                     sql += "WHERE source = ? "
@@ -238,15 +354,16 @@ class KnowledgeArchive:
             except Exception:
                 pass
 
-        ranked: list[tuple[float, dict]] = []
+        ranked: list[tuple[float, float, dict]] = []
         for idx, c in enumerate(candidates):
-            # Combine semantic TF-IDF overlap with document quality
-            score = scores[idx] + 0.05 * float(c["quality"])
-            ranked.append((score, c))
-        ranked.sort(key=lambda pair: pair[0], reverse=True)
+            sim = scores[idx]
+            score = sim + 0.05 * float(c["quality"])
+            ranked.append((score, sim, c))
+        ranked.sort(key=lambda trio: trio[0], reverse=True)
 
         out: list[dict] = []
-        for sc, c in ranked[:limit]:
+        for sc, sim, c in ranked[:limit]:
+            fetched_iso = datetime.fromtimestamp(float(c["fetched_at"]), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             out.append({
                 "id": c["id"],
                 "url": c["url"],
@@ -256,7 +373,12 @@ class KnowledgeArchive:
                 "chars": c["chars"],
                 "quality": round(float(c["quality"]), 3),
                 "score": round(float(sc), 3),
+                "sim": round(float(sim), 3),
                 "fetched_at": c["fetched_at"],
+                "fetched_iso": fetched_iso,
+                "published_at": c.get("published_at") or "",
+                "license": c.get("license") or "Unknown / Attribution-Required",
+                "content_hash": (c.get("content_hash") or "")[:16],
                 "snippet": self._best_passage(c["text"], terms),
             })
         return out
@@ -300,12 +422,20 @@ class KnowledgeArchive:
         highlights = []
         for r in sorted_rows[:10]:
             first_para = r["text"].replace("\n", " ").strip()[:240]
+            fetched_iso = datetime.fromtimestamp(float(r["fetched_at"]), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             highlights.append({
+                "id": r["id"],
                 "title": r["title"],
                 "url": r["url"],
+                "domain": r["domain"],
                 "source": r["source"],
                 "quality": round(float(r["quality"]), 3),
                 "chars": r["chars"],
+                "fetched_at": r["fetched_at"],
+                "fetched_iso": fetched_iso,
+                "published_at": r.get("published_at") or "",
+                "license": r.get("license") or "Unknown / Attribution-Required",
+                "content_hash": (r.get("content_hash") or "")[:16],
                 "summary": first_para + ("..." if len(r["text"]) > 240 else ""),
             })
 

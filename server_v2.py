@@ -14,28 +14,70 @@ from pydantic import BaseModel
 import uvicorn
 
 from archive_db import KnowledgeArchive
+from benchmark_eval import FixedBenchmarkSuite
+from bpe_experiment import BPEExperimentEngine
 from brain_v2 import InternetNetV2, LiveTrainerV2, WebCorpus
 from curated import CuratedCrawler
+from gemini_bridge import GeminiWebNetAgent
+from grok_trainer import GrokWebNetTrainer
 from lora_engine import LiveLoRAEngine
 from utility_suite import fast_complete, ingest_local_directory, neural_compress, score_text
 
-BASE_DIR     = Path(__file__).resolve().parent
-STATIC_DIR   = BASE_DIR / "static"
-CKPT_PATH    = BASE_DIR / "checkpoints" / "webnet_v2.pt"
-ARCHIVE_PATH = BASE_DIR / "data" / "webnet_archive.db"
-LORA_CKPT    = BASE_DIR / "checkpoints" / "smollm2_lora.pt"
+BASE_DIR      = Path(__file__).resolve().parent
+STATIC_DIR    = BASE_DIR / "static"
+CKPT_PATH     = BASE_DIR / "checkpoints" / "webnet_v2.pt"
+ARCHIVE_PATH  = BASE_DIR / "data" / "webnet_archive.db"
+LORA_CKPT     = BASE_DIR / "checkpoints" / "smollm2_lora.pt"
+BENCH_PATH    = BASE_DIR / "data" / "fixed_benchmark.json"
+BPE_TOK_PATH  = BASE_DIR / "data" / "bpe_2048.json"
+BPE_CKPT_PATH = BASE_DIR / "checkpoints" / "webnet_bpe_exp.pt"
+ENV_PATH      = BASE_DIR / ".env"
 
-archive = KnowledgeArchive(ARCHIVE_PATH)
-corpus  = WebCorpus(max_docs=120)
+archive   = KnowledgeArchive(ARCHIVE_PATH)
+benchmark = FixedBenchmarkSuite(BENCH_PATH)
+corpus    = WebCorpus(max_docs=240)
 corpus.set_archive(archive)
-crawler = CuratedCrawler(corpus)
-trainer = LiveTrainerV2(corpus=corpus, crawler=crawler)
+crawler   = CuratedCrawler(corpus)
+trainer   = LiveTrainerV2(corpus=corpus, crawler=crawler, benchmark=benchmark)
 trainer.set_checkpoint_path(CKPT_PATH)
 lora_engine = LiveLoRAEngine(archive=archive, ckpt_path=LORA_CKPT)
+bpe_exp   = BPEExperimentEngine(
+    archive=archive, benchmark=benchmark, tok_path=BPE_TOK_PATH, ckpt_path=BPE_CKPT_PATH
+)
 
 clients: set[WebSocket] = set()
 crawl_wake = asyncio.Event()
+_main_loop: asyncio.AbstractEventLoop | None = None
 _archive_stats_cache = {"data": None, "pages": -1, "ts": 0.0}
+
+
+def _wake_crawler_threadsafe() -> None:
+    if _main_loop is not None and not _main_loop.is_closed():
+        _main_loop.call_soon_threadsafe(crawl_wake.set)
+    else:
+        crawl_wake.set()
+
+
+gemini_agent = GeminiWebNetAgent(
+    trainer=trainer,
+    archive=archive,
+    crawler=crawler,
+    benchmark=benchmark,
+    bpe_exp=bpe_exp,
+    crawl_wake_fn=_wake_crawler_threadsafe,
+    env_path=ENV_PATH,
+)
+
+grok_trainer = GrokWebNetTrainer(
+    trainer=trainer,
+    archive=archive,
+    crawler=crawler,
+    benchmark=benchmark,
+    bpe_exp=bpe_exp,
+    lora_engine=lora_engine,
+    crawl_wake_fn=_wake_crawler_threadsafe,
+    env_path=ENV_PATH,
+)
 
 
 def _get_archive_stats() -> dict:
@@ -90,6 +132,38 @@ class RagRequest(BaseModel):
     top_k: int = 3
     max_new_tokens: int = 110
 
+class ArchiveRemoveRequest(BaseModel):
+    doc_id: int | None = None
+    url: str | None = None
+    domain: str | None = None
+    block_future: bool = True
+    reason: str = "removed by user"
+
+class PatternRequest(BaseModel):
+    pattern: str
+
+class BPERunRequest(BaseModel):
+    steps: int = 35
+
+class GeminiConfigRequest(BaseModel):
+    api_key: str = ""
+    model: str | None = None
+    persist_env: bool = True
+
+class GeminiAskRequest(BaseModel):
+    prompt: str
+    model: str | None = None
+
+class GrokConfigRequest(BaseModel):
+    api_key: str = ""
+    api_id: str = ""
+    model: str | None = None
+    persist_env: bool = True
+
+class GrokAskRequest(BaseModel):
+    prompt: str = ""
+    model: str | None = None
+
 
 async def _crawl_loop() -> None:
     # Seed the corpus rapidly on fresh start before training begins
@@ -111,8 +185,8 @@ async def _crawl_loop() -> None:
                 await asyncio.sleep(0.3)
                 continue
 
-            # Sustainable 24/7 crawl cadence: fast initially, gentle once corpus is populated
-            delay = 2.0 if len(corpus.docs) < 12 else (6.0 if len(corpus.docs) < 40 else 15.0)
+            # Fast multi-domain crawl cadence; RobotsWebCrawler enforces >=12s per domain strictly
+            delay = 1.2 if len(corpus.docs) < 25 else (2.5 if len(corpus.docs) < 80 else 4.0)
             crawl_wake.clear()
             try:
                 await asyncio.wait_for(crawl_wake.wait(), timeout=delay)
@@ -141,6 +215,8 @@ def _empty_telemetry() -> dict:
         "bpc": round((trainer.ema_loss or 4.585) / 0.693147, 3),
         "val_loss": trainer.val_loss, "best_val_loss": trainer.best_val_loss,
         "val_metrics": trainer.val_metrics,
+        "fixed_benchmark": trainer.fixed_benchmark,
+        "regression_alert": trainer.regression_alert,
         "initial_loss": trainer.initial_loss or 4.585, "perplexity": 98.0,
         "acc": 0.0, "ema_acc": trainer.ema_acc,
         "grad_norm_raw": trainer.last_raw_grad_norm,
@@ -181,9 +257,15 @@ def _empty_telemetry() -> dict:
 
 
 def _current_telemetry() -> dict:
-    base = trainer.latest_telemetry if trainer.latest_telemetry else _empty_telemetry()
+    base = dict(trainer.latest_telemetry) if trainer.latest_telemetry else _empty_telemetry()
     base["lora"] = lora_engine.state_summary()
     base["archive_stats"] = _get_archive_stats()
+    base["fixed_benchmark"] = trainer.fixed_benchmark
+    base["regression_alert"] = trainer.regression_alert
+    base["bpe_experiment"] = bpe_exp.state_summary()
+    base["domain_boosts"] = dict(corpus._domain_boosts)
+    base["gemini"] = gemini_agent.state_summary()
+    base["grok"] = grok_trainer.state_summary()
     return base
 
 
@@ -199,6 +281,7 @@ async def _broadcast_loop() -> None:
                 r_stats = crawler.robots_stats()
                 sig = (
                     payload.get("seq", 0),
+                    trainer.step,
                     trainer.running,
                     trainer.speed_mode,
                     trainer.lr_scale,
@@ -214,6 +297,12 @@ async def _broadcast_loop() -> None:
                     r_stats.get("robots_allowed", 0),
                     r_stats.get("robots_blocked", 0),
                     r_stats.get("sitemaps_parsed", 0),
+                    bpe_exp.status,
+                    bpe_exp.step,
+                    (trainer.fixed_benchmark or {}).get("step"),
+                    grok_trainer.status,
+                    grok_trainer.cycles_completed,
+                    grok_trainer.lessons_injected,
                 )
                 if sig != last_sig:
                     last_sig = sig
@@ -226,6 +315,11 @@ async def _broadcast_loop() -> None:
                     payload["val_metrics"] = trainer.val_metrics
                     payload["lora"] = l_state
                     payload["archive_stats"] = a_stats
+                    payload["fixed_benchmark"] = trainer.fixed_benchmark
+                    payload["regression_alert"] = trainer.regression_alert
+                    payload["bpe_experiment"] = bpe_exp.state_summary()
+                    payload["gemini"] = gemini_agent.state_summary()
+                    payload["grok"] = grok_trainer.state_summary()
                     if isinstance(payload.get("crawler"), dict):
                         payload["crawler"]["enabled_sources"] = sorted(crawler.enabled_sources)
                         payload["crawler"]["source_health"] = crawler.source_health
@@ -247,10 +341,14 @@ async def _broadcast_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    global _main_loop
+    _main_loop = asyncio.get_running_loop()
     trainer.load_checkpoint()
     await asyncio.to_thread(archive.backfill_from_docs, list(corpus.docs))
     trainer.start()
     lora_engine.start_background_loop()
+    bpe_exp.start_background_loop(trainer)
+    grok_trainer.start_background_loop()
     if len(corpus.docs) > 0 and trainer.val_metrics is None:
         trainer._trigger_eval_async()
     ct = asyncio.create_task(_crawl_loop())
@@ -260,6 +358,8 @@ async def lifespan(_: FastAPI):
     finally:
         ct.cancel()
         bt.cancel()
+        grok_trainer.stop()
+        bpe_exp.stop()
         lora_engine.stop()
         trainer.stop()
         try:
@@ -390,6 +490,131 @@ async def archive_search_endpoint(q: str = "", limit: int = 8, source: str = "")
 @app.get("/api/archive/digest")
 async def archive_digest_endpoint(topic: str = "", limit: int = 40):
     return await asyncio.to_thread(archive.build_digest, topic, limit)
+
+
+@app.post("/api/archive/remove")
+async def archive_remove_endpoint(req: ArchiveRemoveRequest):
+    res = await asyncio.to_thread(
+        archive.remove_source, req.doc_id, req.url, req.domain, req.block_future, req.reason
+    )
+    if not res.get("ok"):
+        return res
+    corpus_removed = 0
+    frontier_removed = 0
+    if req.domain:
+        corpus_removed += corpus.remove_source(domain=req.domain)
+        frontier_removed += crawler.robots.remove_from_frontier(domain=req.domain)
+    for u in res.get("removed_urls") or ([req.url] if req.url else []):
+        corpus_removed += corpus.remove_source(url=u)
+        frontier_removed += crawler.robots.remove_from_frontier(url=u)
+    _archive_stats_cache["ts"] = 0.0
+    return {**res, "corpus_removed": corpus_removed, "frontier_removed": frontier_removed}
+
+
+@app.get("/api/archive/blocked")
+async def archive_blocked_endpoint():
+    return await asyncio.to_thread(archive.list_blocked)
+
+
+@app.post("/api/archive/unblock")
+async def archive_unblock_endpoint(req: PatternRequest):
+    ok = await asyncio.to_thread(archive.unblock_source, req.pattern)
+    return {"ok": ok}
+
+
+# ── Fixed Benchmark & Regression Evaluation ─────────────────────────────────
+
+@app.get("/api/benchmark")
+async def benchmark_get_endpoint():
+    return {
+        "latest": trainer.fixed_benchmark,
+        "regression_alert": trainer.regression_alert,
+        "history": benchmark.history,
+        "domains": sorted({it["domain"] for it in benchmark.items}),
+        "item_count": len(benchmark.items),
+    }
+
+
+@app.post("/api/benchmark/run")
+async def benchmark_run_endpoint():
+    def _eval():
+        with trainer.lock:
+            ema_snap = {n: t.clone() for n, t in trainer.ema.shadow.items()}
+            step = trainer.step
+        with trainer._eval_lock:
+            for n, p in trainer._eval_model.named_parameters():
+                if n in ema_snap:
+                    p.data.copy_(ema_snap[n])
+            from brain_v2 import encode
+            res = benchmark.evaluate_char_model(trainer._eval_model, encode, trainer.ctx_len, step=step)
+        if res is not None:
+            trainer.fixed_benchmark = res
+            trainer.regression_alert = res.get("regression", trainer.regression_alert)
+        return res
+
+    res = await asyncio.to_thread(_eval)
+    return {"ok": res is not None, "latest": res, "regression_alert": trainer.regression_alert}
+
+
+# ── Experimental BPE Model vs Char Baseline ─────────────────────────────────
+
+@app.get("/api/experiment/bpe/state")
+async def bpe_state_endpoint():
+    return bpe_exp.state_summary()
+
+
+@app.post("/api/experiment/bpe/run")
+async def bpe_run_endpoint(req: BPERunRequest):
+    return bpe_exp.run_comparison_async(trainer, train_steps=req.steps)
+
+
+@app.post("/api/experiment/bpe/auto")
+async def bpe_auto_endpoint(req: AutoToggleRequest):
+    return bpe_exp.set_auto_train(req.enabled)
+
+
+# ── Google Gemini × WebNet Neural Agent Bridge ──────────────────────────────
+
+@app.get("/api/gemini/state")
+async def gemini_state_endpoint():
+    return gemini_agent.state_summary()
+
+
+@app.post("/api/gemini/config")
+async def gemini_config_endpoint(req: GeminiConfigRequest):
+    return gemini_agent.set_api_key(req.api_key, req.model, req.persist_env)
+
+
+@app.post("/api/gemini/ask")
+async def gemini_ask_endpoint(req: GeminiAskRequest):
+    return await asyncio.to_thread(gemini_agent.ask, req.prompt, req.model)
+
+
+# ── xAI Grok Autonomous Training Controller ─────────────────────────────────
+
+@app.get("/api/grok/state")
+async def grok_state_endpoint():
+    return grok_trainer.state_summary()
+
+
+@app.post("/api/grok/config")
+async def grok_config_endpoint(req: GrokConfigRequest):
+    return grok_trainer.set_credentials(req.api_key, req.api_id, req.model, req.persist_env)
+
+
+@app.post("/api/grok/auto")
+async def grok_auto_endpoint(req: AutoToggleRequest):
+    return grok_trainer.set_auto_train(req.enabled)
+
+
+@app.post("/api/grok/train")
+async def grok_train_endpoint(req: GrokAskRequest):
+    return await asyncio.to_thread(grok_trainer.run_training_cycle, req.model)
+
+
+@app.post("/api/grok/ask")
+async def grok_ask_endpoint(req: GrokAskRequest):
+    return await asyncio.to_thread(grok_trainer.run_chat_or_train, req.prompt, req.model)
 
 
 # ── Utility 4: Local Notes/Codebase Indexer & Private Ghost Autocomplete ───────

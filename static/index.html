@@ -5,7 +5,7 @@
 <title>WebNet v2 — Live Self-Training Neural Network</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/style_v2.css?v=12">
+<link rel="stylesheet" href="/static/style_v2.css?v=14">
 </head>
 <body>
 <div class="shell">
@@ -24,9 +24,9 @@
         </svg>
         <span class="brand-name">WebNet <span class="brand-v2">v2</span></span>
       </div>
-      <div class="segmented" id="workspaceTab" title="Switch between live neural training observatory and 4 real AI utilities">
-        <button class="seg active" data-ws="observatory">Observatory</button>
-        <button class="seg" data-ws="tools">Applied Tools</button>
+      <div class="segmented" id="workspaceTab" title="Switch between Research Assistant and live neural training observatory">
+        <button class="seg active" data-ws="tools">Research Assistant</button>
+        <button class="seg" data-ws="observatory">Observatory</button>
       </div>
       <div class="arch-pill" id="archPill">96d · 4h · 10L · ctx768</div>
       <div class="status-pill" id="statusPill">
@@ -75,7 +75,7 @@
   </header>
 
   <!-- ════════════ WORKBENCH ════════════ -->
-  <main class="workbench" id="observatoryView">
+  <main class="workbench hidden" id="observatoryView">
 
     <!-- FULL-WINDOW HERO: STATS + LIVE NEURAL NETWORK -->
     <section class="hero-stage">
@@ -257,11 +257,23 @@
 
         <div class="panel bench-panel">
           <div class="panel-head">
-            <span class="panel-title">Held-out domain evaluation</span>
-            <span class="mono-sm" id="valPoolMeta">EMA weights · unseen 12% tails</span>
+            <div class="head-l">
+              <span class="panel-title">Held-out &amp; Fixed Benchmark Evaluation</span>
+              <span class="mono-sm" id="valPoolMeta">EMA weights · never-trained-on benchmark</span>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="benchRunBtn">Run Fixed Eval</button>
           </div>
+          <div class="alert-banner ok" id="benchAlertBanner">Fixed held-out benchmark monitoring active</div>
           <div class="bench-table" id="domainBenchBody">
             <div class="muted mono-sm">Awaiting validation evaluation…</div>
+          </div>
+          <div class="divider" style="margin:10px 0"></div>
+          <div class="section-sep" style="margin-bottom:6px">
+            <span>Fixed Benchmark (16 Locked Unseen Passages)</span>
+            <span class="mono-sm" id="fixedBenchMeta">loading…</span>
+          </div>
+          <div class="bench-table" id="fixedBenchBody">
+            <div class="muted mono-sm">Run Fixed Eval or wait for step milestone…</div>
           </div>
         </div>
 
@@ -335,18 +347,19 @@
 
   </main>
 
-  <!-- ════════════ APPLIED AI WORKBENCH (4 REAL TOOLS) ════════════ -->
-  <main class="tools-workbench hidden" id="toolsView">
+  <!-- ════════════ RESEARCH ASSISTANT & APPLIED WORKBENCH ════════════ -->
+  <main class="tools-workbench" id="toolsView">
     <div class="tools-grid">
 
-      <!-- TOOL 1: SmolLM2-135M Live LoRA + Curated RAG Q&A -->
+      <!-- TOOL 1: Grounded Research Assistant (RAG + Live LoRA) -->
       <section class="panel tool-card">
         <div class="panel-head">
           <div class="head-l">
-            <span class="panel-title">1. Curated RAG + Live LoRA Assistant</span>
+            <span class="panel-title">1. Research Assistant (Free Archive RAG + Local LoRA)</span>
             <span class="badge-mini" id="loraStatusBadge">unloaded</span>
+            <span class="ev-badge hidden" id="ragEvidenceBadge">--</span>
           </div>
-          <span class="mono-sm" id="loraMeta">SmolLM2-135M-Instruct (~270MB) · Pure PyTorch LoRA</span>
+          <span class="mono-sm" id="loraMeta">SmolLM2-135M-Instruct (~270MB local) · Zero API cost</span>
         </div>
 
         <div class="tool-bar">
@@ -371,7 +384,7 @@
         </form>
 
         <div class="tool-out" id="ragAnswer">
-          <span class="muted">Ask anything about crawled arXiv papers, Wikipedia, StackOverflow, or your local notes/code.</span>
+          <span class="muted">Ask anything about crawled arXiv papers, Wikipedia, StackOverflow, open-web articles, or local code. Shows strict citations &amp; abstains when archive lacks evidence.</span>
         </div>
 
         <div class="section-sep">
@@ -385,7 +398,7 @@
       <section class="panel tool-card">
         <div class="panel-head">
           <div class="head-l">
-            <span class="panel-title">2. Permanent SQLite Archive &amp; Digest Radar</span>
+            <span class="panel-title">2. Permanent SQLite Archive &amp; Attribution Radar</span>
           </div>
           <span class="mono-sm" id="archStatsMeta">0 archived docs · 0 chars · SQLite FTS5</span>
         </div>
@@ -404,6 +417,7 @@
             <option value="gutenberg">gutenberg</option>
             <option value="news">news</option>
             <option value="user-url">user-url</option>
+            <option value="grok-teacher">grok-teacher</option>
             <option value="local">local</option>
           </select>
           <button type="submit" class="btn btn-sm">Search</button>
@@ -411,9 +425,35 @@
         </form>
 
         <div class="q-chips" id="archKeywords"></div>
+        <div class="status-line" style="font-size:10.5px">Attribution policy: stores URL, title, published date, retrieval time, license &amp; SHA-256. Public access does not imply redistribution rights — use Remove to purge &amp; block any source.</div>
         <div class="tool-list tall" id="archOutput">
           <div class="muted mono-sm">Click Topic Digest or enter keywords to query everything ever ingested.</div>
         </div>
+      </section>
+
+      <!-- TOOL 3: Free Autonomous Self-Curriculum & 40-Site Open-Internet Crawler -->
+      <section class="panel tool-card span-2">
+        <div class="panel-head">
+          <div class="head-l">
+            <span class="panel-title">3. Free Self-Training Curriculum &amp; 40-Site robots.txt Web Crawler</span>
+            <span class="ev-badge strong">100% Free · Self-Hosted</span>
+          </div>
+          <span class="mono-sm" id="selfTrainMeta">Parallel multi-domain crawling (12s/dom rate limit) + Fixed-Benchmark domain balancing</span>
+        </div>
+
+        <div class="tool-bar">
+          <form class="crawl-form" id="selfCrawlForm" style="flex:1;min-width:260px">
+            <input id="selfCrawlInp" class="inp" placeholder="Add any public URL or topic to crawl &amp; learn (strictly checks robots.txt)..." autocomplete="off">
+            <button type="submit" class="btn btn-primary btn-sm">Crawl &amp; Learn</button>
+          </form>
+          <button type="button" class="btn btn-ghost btn-sm" id="selfFetchNowBtn">Crawl Batch Now</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="selfResetRunBtn">New Crawl Run</button>
+        </div>
+
+        <div class="q-chips" id="selfDomainBoosts">
+          <span class="mono-sm muted">Adaptive domain weights will appear once fixed benchmark runs…</span>
+        </div>
+        <div class="status-line" id="selfCrawlerSummary">Waiting for live telemetry…</div>
       </section>
 
       <!-- TOOL 3: Perplexity Anomaly Scorer & Lossless Neural Compressor -->
@@ -473,9 +513,96 @@ Standard attention layers aggregate information from previous context positions 
         </div>
       </section>
 
+      <!-- TOOL 5: Experimental BPE vs Char-98 Representation Comparison -->
+      <section class="panel tool-card span-2">
+        <div class="panel-head">
+          <div class="head-l">
+            <span class="panel-title">5. Tokenizer Experiment: Byte-Level BPE (2048) vs Char (98) Fair Benchmark</span>
+            <span class="badge-mini" id="bpeStatusBadge">idle</span>
+          </div>
+          <span class="mono-sm" id="bpeMeta">Parameter-matched (~1.08M vs 1.12M) · Evaluated on identical Fixed Benchmark in invariant Bits-Per-Byte (BPB)</span>
+        </div>
+        <div class="tool-bar">
+          <button type="button" class="btn btn-primary btn-sm" id="bpeRunBtn">Train +35 BPE Steps &amp; Compare Fairly</button>
+          <label class="toggle-row">
+            <input type="checkbox" id="bpeAutoChk">
+            <span class="mono-sm">Auto-train BPE continuously</span>
+          </label>
+          <span class="mono-sm" id="bpeStepMeta" style="margin-left:auto">step 0 · vocab 2,048</span>
+        </div>
+        <div class="tool-out" id="bpeOutput" style="max-height:none">
+          <span class="muted">Click "Train +35 BPE Steps &amp; Compare Fairly" or enable continuous auto-training to train the experimental Byte-Level BPE Transformer on your archive and compare Bits-Per-Byte (BPB) head-to-head against InternetNetV2 (98-char) on the same fixed held-out benchmark.</span>
+        </div>
+      </section>
+
+      <!-- Optional External BYO API Bridges (collapsed so zero paywall prompts shown) -->
+      <details class="panel span-2" style="padding:10px 14px;background:var(--bg2)">
+        <summary class="mono-sm" style="cursor:pointer;color:var(--t2)">Optional: Connect External API Keys (xAI Grok / Google Gemini) — Not Required for Self-Training</summary>
+        <div class="tools-grid" style="margin-top:12px">
+          <section class="panel tool-card">
+            <div class="panel-head">
+              <div class="head-l">
+                <span class="panel-title">xAI Grok Trainer Bridge</span>
+                <span class="ev-badge moderate" id="grokStatusBadge">idle</span>
+              </div>
+              <span class="mono-sm" id="grokMeta">Requires funded xAI account</span>
+            </div>
+            <form class="crawl-form" id="grokConfigForm">
+              <select id="grokModelSel" class="inp inp-sel" style="max-width:155px">
+                <option value="grok-3-mini" selected>grok-3-mini</option>
+                <option value="grok-3">grok-3</option>
+                <option value="grok-4-0709">grok-4-0709</option>
+              </select>
+              <input id="grokKeyInput" type="password" class="inp mono" placeholder="Update XAI_API_KEY (.env)" autocomplete="off">
+              <button type="submit" class="btn btn-sm">Save Key</button>
+            </form>
+            <div class="tool-bar">
+              <button type="button" class="btn btn-primary btn-sm" id="grokTrainBtn">Run 1 Grok Cycle</button>
+              <label class="toggle-row"><input type="checkbox" id="grokAutoChk"><span class="mono-sm">Auto</span></label>
+              <span class="mono-sm" style="margin-left:auto" id="grokCycleMeta">0 cycles · 0 lessons</span>
+            </div>
+            <form class="crawl-form" id="grokAskForm">
+              <input id="grokAskInput" class="inp" placeholder="Instruct Grok..." autocomplete="off">
+              <button type="submit" class="btn btn-sm" id="grokAskBtn">Send</button>
+            </form>
+            <div class="tool-out" id="grokAnswer"><span class="muted">Optional external Grok controller.</span></div>
+            <div class="tool-list" id="grokTrace" style="max-height:110px"></div>
+          </section>
+
+          <section class="panel tool-card">
+            <div class="panel-head">
+              <div class="head-l">
+                <span class="panel-title">Google Gemini Bridge</span>
+                <span class="ev-badge weak" id="gemStatusBadge">API key needed</span>
+              </div>
+              <span class="mono-sm" id="gemMeta">Free tier at aistudio.google.com</span>
+            </div>
+            <form class="crawl-form" id="gemConfigForm">
+              <select id="gemModelSel" class="inp inp-sel" style="max-width:170px">
+                <option value="gemini-2.5-flash" selected>gemini-2.5-flash</option>
+                <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+                <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
+              </select>
+              <input id="gemKeyInput" type="password" class="inp mono" placeholder="Paste GEMINI_API_KEY (.env)" autocomplete="off">
+              <button type="submit" class="btn btn-sm">Save Key</button>
+            </form>
+            <div class="preset-row" id="gemPresets">
+              <button type="button" class="chip-btn" data-gem="Check WebNet status, run the fixed benchmark, and diagnose which domain needs improvement.">Diagnose</button>
+              <button type="button" class="chip-btn" data-gem="Use WebNet to predict next tokens from 'Neural networks learn '">Predict</button>
+            </div>
+            <form class="crawl-form" id="gemAskForm">
+              <input id="gemAskInput" class="inp" placeholder="Ask Gemini to inspect/drive WebNet..." autocomplete="off">
+              <button type="submit" class="btn btn-sm" id="gemAskBtn">Ask</button>
+            </form>
+            <div class="tool-out" id="gemAnswer"><span class="muted">Optional Google AI Studio bridge.</span></div>
+            <div class="tool-list" id="gemTrace" style="max-height:110px"></div>
+          </section>
+        </div>
+      </details>
+
     </div>
   </main>
 </div>
-<script src="/static/app_v2.js?v=13"></script>
+<script src="/static/app_v2.js?v=17"></script>
 </body>
 </html>
