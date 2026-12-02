@@ -544,3 +544,59 @@ def test_adaptive_domain_curriculum_and_distinct_frontier():
     assert boosts["Science & AI"] == 1.0
     assert boosts["Code & Tech"] > boosts["Science & AI"]
     assert boosts["Literature"] >= boosts["Code & Tech"]
+
+
+def test_domain_balanced_eviction_and_replay_preserves_code_tech():
+    from brain_v2 import infer_macro_domain
+
+    assert infer_macro_domain("web", "https://docs.python.org/3/library/asyncio.html") == "Code & Tech"
+    assert infer_macro_domain("web", "https://pytorch.org/blog/fast-attention") == "Science & AI"
+
+    corpus = WebCorpus(max_docs=10)
+    code_urls = []
+    code_topics = ["asyncio", "sqlite", "compiler", "sockets"]
+    for i, topic in enumerate(code_topics):
+        u = f"https://docs.python.org/3/mod_{i}.html"
+        code_urls.append(u)
+        body = (
+            f"The {topic} subsystem handles structured execution with explicit error bounds "
+            f"and clear memory ownership across concurrent tasks in module {i}. "
+            f"When developers profile throughput under load, deterministic scheduling and "
+            f"zero-copy buffers improve tail latency across worker pools for {topic} version {i}. "
+            f"Always check cancellation tokens, resource cleanup handlers, and timeouts cleanly."
+        )
+        assert corpus.add_document(u, f"Python Mod {i}", "web", body) is not None
+
+    sci_topics = ["diffusion", "transformers", "thermodynamics", "optics", "genomics",
+                  "topology", "magnetism", "catalysis", "astrophysics", "neuroscience"]
+    for i, topic in enumerate(sci_topics):
+        body = (
+            f"Recent experiments in {topic} reveal how conservation laws and scaling exponents "
+            f"govern complex behavior across laboratory measurements in study {i}. "
+            f"By combining stochastic modeling with controlled empirical probes, researchers "
+            f"verify the predicted boundary conditions and stability thresholds for {topic} trial {i}."
+        )
+        assert corpus.add_document(
+            f"https://arxiv.org/abs/2601.{i:05d}", f"Science Paper {i}", "arxiv", body
+        ) is not None
+
+    counts = corpus.domain_counts()
+    assert counts["Code & Tech"] >= 2  # Protected from Science & AI FIFO flood
+
+    # Removing one Code & Tech doc and replaying it via replay_from_archive restores it cleanly
+    corpus.remove_source(url=code_urls[0])
+    replay_body = (
+        "When debugging asynchronous pipelines in Python, isolating the event loop and checking "
+        "which coroutine holds a lock prevents silent deadlock across producer and consumer queues. "
+        "Adding structured timeouts, bounded buffers, and graceful task cancellation guarantees "
+        "predictable shutdown behavior even when upstream sockets drop unexpectedly."
+    )
+    replayed = corpus.replay_from_archive([
+        {
+            "url": code_urls[0],
+            "title": "Python Mod 0",
+            "source": "stackexchange",
+            "text": replay_body,
+        }
+    ])
+    assert replayed == 1

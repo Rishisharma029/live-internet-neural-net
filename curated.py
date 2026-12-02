@@ -27,7 +27,7 @@ import httpx
 from brain_v2 import WebCorpus, WebDocument
 from robots_crawler import RobotsWebCrawler, USER_AGENT as UA, is_safe_public_url
 
-# Top ML/AI GitHub repos whose READMEs contain high-quality technical English
+# Top ML/AI/Systems GitHub repos whose READMEs contain high-quality technical English
 ML_REPOS = [
     "karpathy/nanoGPT", "karpathy/minGPT", "karpathy/makemore",
     "huggingface/transformers", "openai/whisper",
@@ -41,6 +41,13 @@ ML_REPOS = [
     "run-llama/llama_index", "langchain-ai/langchain",
     "invoke-ai/InvokeAI", "ggerganov/llama.cpp",
     "mlc-ai/mlc-llm", "apple/corenet",
+    "tiangolo/fastapi", "pydantic/pydantic", "encode/httpx", "encode/uvicorn",
+    "pallets/flask", "django/django", "pytest-dev/pytest", "scikit-learn/scikit-learn",
+    "numpy/numpy", "scipy/scipy", "pandas-dev/pandas", "duckdb/duckdb",
+    "ClickHouse/ClickHouse", "postgres/postgres", "redis/redis", "sqlite/sqlite",
+    "rust-lang/rust", "tokio-rs/tokio", "serde-rs/serde", "golang/go",
+    "kubernetes/kubernetes", "docker/compose", "torvalds/linux", "git/git",
+    "llvm/llvm-project", "vllm-project/vllm", "sgl-project/sglang",
 ]
 
 ARXIV_CATS = [
@@ -56,6 +63,9 @@ SE_TAG_SETS = [
     "mathematics;linear-algebra", "statistics;probability",
     "reinforcement-learning", "data-science;feature-engineering",
     "python;scikit-learn", "bert;transformers;nlp",
+    "python;asyncio", "rust;memory-management", "go;concurrency",
+    "sql;query-optimization", "linux;kernel", "docker;kubernetes",
+    "c++;templates", "typescript;generics", "fastapi;pydantic",
 ]
 
 NEWS_RSS = [
@@ -113,13 +123,13 @@ class CuratedCrawler:
     """
 
     SOURCE_WEIGHTS = {
-        "web":           2.6,   # robots.txt-compliant open web + public sitemaps + live articles
-        "arxiv":         2.5,   # ML/science density (latest papers first)
+        "web":           2.4,   # robots.txt-compliant open web + public sitemaps + live articles
+        "arxiv":         2.2,   # ML/science density (latest papers first)
         "wikipedia":     2.0,   # encyclopedic full text
         "openalex":      2.0,   # research abstracts (latest + high-cited)
-        "stackexchange": 1.6,   # technical Q&A
+        "stackexchange": 2.1,   # technical Q&A
         "europepmc":     1.5,   # peer-reviewed science papers
-        "github":        1.2,   # ML README docs
+        "github":        1.8,   # ML & systems README docs
         "gutenberg":     1.2,   # classic English literature
         "news":          1.4,   # real-time tech/science news
     }
@@ -502,7 +512,8 @@ class CuratedCrawler:
 
     async def _fetch_stackexchange(self, client: httpx.AsyncClient) -> list[WebDocument]:
         tags = random.choice(SE_TAG_SETS)
-        page = random.randint(1, 80)
+        # StackExchange API v2.3 rejects unauthenticated requests for page > 25 with HTTP 400
+        page = random.randint(1, 25)
         self._log("Fetching", f"StackOverflow: {tags}")
 
         res = await client.get(
@@ -748,8 +759,40 @@ class CuratedCrawler:
         if not self._github_pool:
             self._github_pool = list(ML_REPOS)
             random.shuffle(self._github_pool)
-        repo     = self._github_pool.pop()
-        raw_url  = f"https://raw.githubusercontent.com/{repo}/master/README.md"
+
+        # Pick an unvisited repo from pool when possible, or discover fresh ones via GitHub Search
+        repo = ""
+        for _ in range(min(8, len(self._github_pool))):
+            cand = self._github_pool.pop()
+            if (
+                f"https://raw.githubusercontent.com/{cand}/main/README.md" not in self.corpus.visited_urls
+                and f"https://raw.githubusercontent.com/{cand}/master/README.md" not in self.corpus.visited_urls
+            ):
+                repo = cand
+                break
+
+        if not repo:
+            try:
+                q_topic = random.choice(["python", "rust", "systems", "machine-learning", "database", "compiler"])
+                sr = await client.get(
+                    "https://api.github.com/search/repositories",
+                    params={"q": f"topic:{q_topic} stars:>2000", "sort": "stars", "per_page": 25,
+                            "page": random.randint(1, 4)},
+                    timeout=10,
+                )
+                if sr.status_code == 200:
+                    names = [item.get("full_name", "") for item in sr.json().get("items", []) if item.get("full_name")]
+                    random.shuffle(names)
+                    for nm in names:
+                        if f"https://raw.githubusercontent.com/{nm}/main/README.md" not in self.corpus.visited_urls:
+                            repo = nm
+                            break
+            except Exception:
+                pass
+        if not repo:
+            repo = random.choice(ML_REPOS)
+
+        raw_url = f"https://raw.githubusercontent.com/{repo}/master/README.md"
         self._log("Fetching", f"GitHub README: {repo}", raw_url)
 
         for branch in ("main", "master"):

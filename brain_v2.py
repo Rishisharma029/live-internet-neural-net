@@ -574,6 +574,43 @@ DOMAIN_MAP = {
     "grok-teacher":  "Science & AI",
 }
 
+_CODE_TECH_HINTS = (
+    "github.", "stackoverflow.", "docs.python.org", "peps.python.org", "sqlite.org",
+    "fastapi.", "rust-lang.org", "go.dev", "kubernetes.io", "postgresql.org", "redis.io",
+    "duckdb.org", "clickhouse.", "llvm.org", "gcc.gnu.org", "developer.mozilla.org",
+    "nodejs.org", "typescriptlang.org", "ziglang.org", "kernel.org", "git-scm.com",
+    "docker.com", "nginx.org", "pydantic.dev", "python-httpx.org", "uvicorn.org",
+    "lwn.net", "cloudflare.com", "simonwillison.net", "engineering.fb.com",
+    "netflixtechblog.com", "martin.kleppmann", "jvns.ca", "thegreenplace.net",
+    "danluu.com", "rachelbythebay.com", "stripe.com/blog", "dropbox.tech",
+    "tailscale.com", "fly.io", "oxide.computer", "antirez.com", "aphyr.com",
+    "fabiensanglard.net", "nullprogram.com", "drewdevault.com", "matklad.github.io",
+    "dev.to", "lobste.rs", "news.ycombinator.com", "schneier.com", "krebsonsecurity",
+    "portswigger.net", "owasp.org", "words.filippo.io", "rfc-editor.org", "ietf.org",
+)
+_SCIENCE_HINTS = (
+    "pytorch.org", "lilianweng.github.io", "jalammar.github.io", "colah.github.io",
+    "distill.pub", "huggingface.co", "bair.berkeley.edu", "openai.com", "deepmind.google",
+    "anthropic.com", "ai.meta.com", "research.google", "nvidia.com", "fast.ai",
+    "karpathy.github.io", "huyenchip.com", "sebastianraschka.com", "interconnects.ai",
+    "transformer-circuits.pub", "eleuther.ai", "nasa.gov", "quantamagazine.org",
+    "phys.org", "sciencedaily.com", "nature.com", "science.org", "cern", "ligo.",
+    "elifesciences.org", "plos.org", "nih.gov", "biorxiv.org", "mit.edu", "stanford.edu",
+)
+
+
+def infer_macro_domain(source: str, url: str = "") -> str:
+    """Classify a document into one of the 4 macro-domains using source and URL."""
+    if source in ("web", "user-url") and url:
+        low = url.lower()
+        if any(h in low for h in _CODE_TECH_HINTS):
+            return "Code & Tech"
+        if any(h in low for h in _SCIENCE_HINTS):
+            return "Science & AI"
+        if any(h in low for h in ("plato.stanford", "iep.utm.edu", "gutenberg", "standardebooks", "poetryfoundation")):
+            return "Literature"
+    return DOMAIN_MAP.get(source, "Encyclopedia")
+
 
 @dataclass
 class WebDocument:
@@ -769,6 +806,8 @@ class WebCorpus:
                 license_name=str(license_name or "")[:80],
             )
             self.next_id += 1
+            if self.docs.maxlen and len(self.docs) >= self.docs.maxlen:
+                self._evict_overrepresented_locked()
             self.docs.append(doc)
             if len(self._visited_order) == self._visited_order.maxlen:
                 evicted = self._visited_order[0]
@@ -794,6 +833,60 @@ class WebCorpus:
                 pass
         return doc
 
+    def _evict_overrepresented_locked(self) -> None:
+        """Evict the oldest doc from the largest macro-domain to prevent rare-domain starvation."""
+        if not self.docs:
+            return
+        counts: dict[str, int] = {}
+        for d in self.docs:
+            dom = infer_macro_domain(d.source, d.url)
+            counts[dom] = counts.get(dom, 0) + 1
+        top_dom = max(counts, key=counts.__getitem__)
+        if len(counts) <= 1 or counts[top_dom] <= max(2, (self.docs.maxlen or len(self.docs)) // 5):
+            self.docs.popleft()
+            return
+        for idx, d in enumerate(self.docs):
+            if infer_macro_domain(d.source, d.url) == top_dom:
+                del self.docs[idx]
+                return
+        self.docs.popleft()
+
+    def domain_counts(self) -> dict[str, int]:
+        counts = {k: 0 for k in ("Science & AI", "Encyclopedia", "Code & Tech", "Literature")}
+        with self.lock:
+            for d in self.docs:
+                dom = infer_macro_domain(d.source, d.url)
+                counts[dom] = counts.get(dom, 0) + 1
+        return counts
+
+    def replay_from_archive(self, rows: list[dict]) -> int:
+        """Re-inject archived docs into WebCorpus when a domain drops out of the rolling buffer."""
+        added = 0
+        for row in rows:
+            url = str(row.get("url") or "")
+            raw_text = str(row.get("text") or "")
+            if not url or not raw_text or self.is_blocked(url):
+                continue
+            with self.lock:
+                if any(d.url == url or _normalize_url(d.url) == _normalize_url(url) for d in self.docs):
+                    continue
+                self.visited_urls.discard(url)
+                self.visited_urls.discard(_normalize_url(url))
+                text = clean_text(raw_text)[:14_000]
+                digest, _ = _text_fingerprint(text)
+                if digest in self._benchmark_hashes:
+                    continue
+                self._seen_hashes.discard(digest)
+            doc = self.add_document(
+                url=url,
+                title=str(row.get("title") or url),
+                source=str(row.get("source") or "web"),
+                raw_text=raw_text,
+            )
+            if doc is not None:
+                added += 1
+        return added
+
     def sample_batch(
         self, batch_size: int, ctx_len: int
     ) -> tuple[torch.Tensor, torch.Tensor, WebDocument] | None:
@@ -814,18 +907,19 @@ class WebCorpus:
         with self.lock:
             dom_boosts = dict(self._domain_boosts)
         weights = [
-            (d.quality * dom_boosts.get(DOMAIN_MAP.get(d.source, "Encyclopedia"), 1.0))
+            (d.quality * dom_boosts.get(infer_macro_domain(d.source, d.url), 1.0))
             / math.sqrt(1.0 + 0.12 * d.times_sampled)
             for d in docs_list
         ]
         total_w = sum(weights) or 1.0
         probs   = [w / total_w for w in weights]
         sampled_docs: list[WebDocument] = []
+        max_boost = max(dom_boosts.values()) if dom_boosts else 1.0
 
         for b in range(batch_size):
-            if b == 0:
+            if b == 0 and (max_boost < 1.35 or random.random() < 0.45):
                 doc = primary
-            elif random.random() < 0.45:
+            elif random.random() < 0.35:
                 doc = random.choice(recent)
             else:
                 r = random.random()
@@ -903,7 +997,7 @@ class WebCorpus:
                     accs.append(acc)
                     doc_losses.append(lv)
                     doc_accs.append(acc)
-                m_dom = DOMAIN_MAP.get(doc.source, "Encyclopedia")
+                m_dom = infer_macro_domain(doc.source, doc.url)
                 if m_dom in domain_stats:
                     domain_stats[m_dom]["docs"] += 1
                     domain_stats[m_dom]["losses"].extend(doc_losses)
@@ -913,7 +1007,7 @@ class WebCorpus:
             for dom_name, dst in domain_stats.items():
                 if dst["docs"] > 0:
                     continue
-                extra = [d for d in pool if DOMAIN_MAP.get(d.source, "Encyclopedia") == dom_name][-2:]
+                extra = [d for d in pool if infer_macro_domain(d.source, d.url) == dom_name][-2:]
                 for doc in extra:
                     toks = doc.val_tokens
                     assert toks is not None

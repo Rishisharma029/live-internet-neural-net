@@ -165,7 +165,31 @@ class GrokAskRequest(BaseModel):
     model: str | None = None
 
 
+_REPLAY_SOURCES = {
+    "Code & Tech": ("stackexchange", "github", "local"),
+    "Literature": ("gutenberg",),
+    "Science & AI": ("arxiv", "openalex", "europepmc"),
+    "Encyclopedia": ("wikipedia", "news"),
+}
+
+
+def _rebalance_underrepresented_domains() -> None:
+    """Replay high-quality archived docs whenever any domain falls below replay floor."""
+    counts = corpus.domain_counts()
+    alert = trainer.regression_alert or {}
+    worst_dom = alert.get("worst_domain") if alert.get("active") else None
+    for dom, sources in _REPLAY_SOURCES.items():
+        floor = 32 if dom == worst_dom else 20
+        if counts.get(dom, 0) < floor:
+            rows = []
+            for src in sources:
+                rows.extend(archive.sample_training_texts(limit=3, source=src))
+            if rows:
+                corpus.replay_from_archive(rows[:4])
+
+
 async def _crawl_loop() -> None:
+    _rebalance_underrepresented_domains()
     # Seed the corpus rapidly on fresh start before training begins
     seed_needed = max(0, 3 - len(corpus.docs))
     for _ in range(seed_needed):
@@ -175,8 +199,12 @@ async def _crawl_loop() -> None:
             pass
         await asyncio.sleep(0.2)
 
+    cycle = 0
     while True:
         try:
+            cycle += 1
+            if cycle % 6 == 0:
+                await asyncio.to_thread(_rebalance_underrepresented_domains)
             has_prio = bool(crawler.priority_targets)
             if crawler.auto_crawl or has_prio or corpus.total_pages_crawled == 0:
                 await crawler.fetch_one()
