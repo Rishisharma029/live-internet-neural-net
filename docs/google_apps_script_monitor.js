@@ -14,7 +14,7 @@
  *        REPORT_TO_EMAIL        = i.rishisharma2007@gmail.com
  *        GITHUB_DISPATCH_TOKEN  = <optional repo PAT with actions:write to dispatch rich PNG workflow>
  *   4. Run `installCloudTrigger()` once and authorize permissions.
- *   5. Optionally run `checkWebNetAndEmail(true)` once to test delivery immediately.
+ *   5. Optionally select `testCloudEmailNow` and click Run once to verify delivery immediately.
  */
 
 var GIST_FILENAME = "webnet_telemetry.json";
@@ -115,7 +115,12 @@ function _barRow(label, pct, detail, color) {
   );
 }
 
+function testCloudEmailNow() {
+  checkWebNetAndEmail(true);
+}
+
 function checkWebNetAndEmail(forceSend) {
+  var isForced = forceSend === true;
   var props = PropertiesService.getScriptProperties();
   var gistId = props.getProperty("HEARTBEAT_GIST_ID");
   var ghToken = props.getProperty("HEARTBEAT_GH_TOKEN");
@@ -128,12 +133,12 @@ function checkWebNetAndEmail(forceSend) {
   var stateDoc = _fetchGistState(gistId, ghToken);
   var nowSec = Date.now() / 1000.0;
   var lastEmailSec = Number(stateDoc.last_email_utc || 0);
-  if (!forceSend && lastEmailSec > 0 && (nowSec - lastEmailSec) / 60.0 < DEDUP_MINUTES) {
+  if (!isForced && lastEmailSec > 0 && (nowSec - lastEmailSec) / 60.0 < DEDUP_MINUTES) {
     return;
   }
 
   // First try triggering GitHub Actions workflow_dispatch on demand for full PNG charts.
-  if (_tryDispatchGitHubWorkflow(dispatchToken, Boolean(forceSend))) {
+  if (_tryDispatchGitHubWorkflow(dispatchToken, isForced)) {
     Utilities.sleep(30000);
     var refreshed = _fetchGistState(gistId, ghToken);
     var updatedEmailSec = Number(refreshed.last_email_utc || 0);
