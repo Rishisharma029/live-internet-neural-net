@@ -501,8 +501,9 @@ Standard attention layers aggregate information from previous context positions 
           <span class="sub-label">Private Ghost Editor (press <kbd>Tab</kbd> to accept suggestion)</span>
           <select id="compEngineSel" class="lr-scale-sel" style="margin-left:auto">
             <option value="auto" selected>Auto engine</option>
-            <option value="webnet">WebNet 1.1M (~15ms)</option>
             <option value="lora">SmolLM2-LoRA (fluent)</option>
+            <option value="bpe">BPE-4096 (FIM)</option>
+            <option value="webnet">WebNet 1.1M (~15ms)</option>
           </select>
           <button type="button" class="btn btn-ghost btn-sm" id="compRunBtn">Suggest</button>
         </div>
@@ -517,10 +518,10 @@ Standard attention layers aggregate information from previous context positions 
       <section class="panel tool-card span-2">
         <div class="panel-head">
           <div class="head-l">
-            <span class="panel-title">5. Tokenizer Experiment: Byte-Level BPE (2048) vs Char (98) Fair Benchmark</span>
+            <span class="panel-title">5. Tokenizer Experiment: Byte-Level BPE (4096 + FIM) vs Char (98) Fair Benchmark</span>
             <span class="badge-mini" id="bpeStatusBadge">idle</span>
           </div>
-          <span class="mono-sm" id="bpeMeta">Parameter-matched (~1.08M vs 1.12M) · Evaluated on identical Fixed Benchmark in invariant Bits-Per-Byte (BPB)</span>
+          <span class="mono-sm" id="bpeMeta">4,096 subwords + Fill-in-the-Middle · Evaluated on identical Fixed Benchmark in Bits-Per-Byte (BPB)</span>
         </div>
         <div class="tool-bar">
           <button type="button" class="btn btn-primary btn-sm" id="bpeRunBtn">Train +35 BPE Steps &amp; Compare Fairly</button>
@@ -528,10 +529,45 @@ Standard attention layers aggregate information from previous context positions 
             <input type="checkbox" id="bpeAutoChk">
             <span class="mono-sm">Auto-train BPE continuously</span>
           </label>
-          <span class="mono-sm" id="bpeStepMeta" style="margin-left:auto">step 0 · vocab 2,048</span>
+          <span class="mono-sm" id="bpeStepMeta" style="margin-left:auto">step 0 · vocab 4,096</span>
         </div>
         <div class="tool-out" id="bpeOutput" style="max-height:none">
           <span class="muted">Click "Train +35 BPE Steps &amp; Compare Fairly" or enable continuous auto-training to train the experimental Byte-Level BPE Transformer on your archive and compare Bits-Per-Byte (BPB) head-to-head against InternetNetV2 (98-char) on the same fixed held-out benchmark.</span>
+        </div>
+      </section>
+
+      <!-- TOOL 6: Coding Workbench & Real 12-Task Pass@1 Benchmark -->
+      <section class="panel tool-card span-2">
+        <div class="panel-head">
+          <div class="head-l">
+            <span class="panel-title">6. Coding Assistant, Python AST Verifier &amp; Real Pass@1 Benchmark</span>
+            <span class="badge-mini" id="codeBenchBadge">0% pass@1</span>
+          </div>
+          <span class="mono-sm" id="codeBenchMeta">12 locked unit-test tasks · isolated Python -I subprocess (zero simulation)</span>
+        </div>
+        <div class="tool-bar">
+          <select id="codeTaskSel" class="inp inp-sel" style="max-width:140px">
+            <option value="generate" selected>Write Code</option>
+            <option value="fix">Debug / Fix</option>
+            <option value="review">Code Review</option>
+            <option value="explain">Explain Code</option>
+            <option value="complete">Complete Code</option>
+          </select>
+          <input id="codePromptInp" class="inp" style="flex:1;min-width:220px" placeholder="Describe function or coding task (e.g. Write merge_sorted_lists in Python)..." autocomplete="off">
+          <label class="toggle-row" title="Reinforce SmolLM2 LoRA only if AST and unit tests pass">
+            <input type="checkbox" id="codeLearnChk" checked>
+            <span class="mono-sm">Learn if Verified</span>
+          </label>
+          <button type="button" class="btn btn-primary btn-sm" id="codeAssistBtn">Generate &amp; Verify</button>
+          <button type="button" class="btn btn-sm" id="codeAnalyzeBtn">Check Syntax &amp; Tests</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="codeBenchRunBtn">Run 12-Task Pass@1</button>
+        </div>
+        <div class="tools-grid" style="margin-top:8px">
+          <textarea id="codeCtxInp" class="tool-textarea mono" rows="5" placeholder="Paste Python code to fix, explain, review, or test..."></textarea>
+          <textarea id="codeTestsInp" class="tool-textarea mono" rows="5" placeholder="Optional real Python assert tests (executed in isolated sandbox)..."></textarea>
+        </div>
+        <div class="tool-out" id="codeOutput" style="max-height:none;margin-top:8px">
+          <span class="muted">Generate code grounded in GitHub/StackOverflow archive sources, verify Python AST &amp; real unit assertions, or run the 12-task Pass@1 benchmark.</span>
         </div>
       </section>
 
@@ -603,6 +639,6 @@ Standard attention layers aggregate information from previous context positions 
     </div>
   </main>
 </div>
-<script src="/static/app_v2.js?v=17"></script>
+<script src="/static/app_v2.js?v=18"></script>
 </body>
 </html>

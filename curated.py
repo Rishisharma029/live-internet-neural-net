@@ -752,7 +752,7 @@ class CuratedCrawler:
             return []
 
     # ------------------------------------------------------------------
-    # Source 7: GitHub ML/AI README files
+    # Source 7: GitHub ML/AI/Systems Real Source Code + README files
     # ------------------------------------------------------------------
 
     async def _fetch_github(self, client: httpx.AsyncClient) -> list[WebDocument]:
@@ -760,7 +760,6 @@ class CuratedCrawler:
             self._github_pool = list(ML_REPOS)
             random.shuffle(self._github_pool)
 
-        # Pick an unvisited repo from pool when possible, or discover fresh ones via GitHub Search
         repo = ""
         for _ in range(min(8, len(self._github_pool))):
             cand = self._github_pool.pop()
@@ -792,10 +791,61 @@ class CuratedCrawler:
         if not repo:
             repo = random.choice(ML_REPOS)
 
-        raw_url = f"https://raw.githubusercontent.com/{repo}/master/README.md"
-        self._log("Fetching", f"GitHub README: {repo}", raw_url)
+        results: list[WebDocument] = []
+        raw_url = f"https://raw.githubusercontent.com/{repo}/main/README.md"
+        self._log("Fetching", f"GitHub code & docs: {repo}", raw_url)
 
-        for branch in ("main", "master"):
+        # 1. Discover real source files (.py/.ts/.js/.rs/.go/.sql) via GitHub Trees API
+        code_exts = (".py", ".ts", ".js", ".rs", ".go", ".sql")
+        skip_parts = ("test", "vendor", "node_modules", "dist", "build", ".min.", "__pycache__", "docs/")
+        active_branch = "main"
+        candidate_paths: list[str] = []
+        for br in ("main", "master"):
+            try:
+                tr = await client.get(
+                    f"https://api.github.com/repos/{repo}/git/trees/{br}",
+                    params={"recursive": "1"},
+                    timeout=10,
+                )
+                if tr.status_code == 200:
+                    active_branch = br
+                    tree = tr.json().get("tree") or []
+                    for entry in tree:
+                        if entry.get("type") != "blob":
+                            continue
+                        p = str(entry.get("path") or "")
+                        sz = int(entry.get("size") or 0)
+                        low = p.lower()
+                        if not low.endswith(code_exts) or sz < 500 or sz > 18000:
+                            continue
+                        if any(sp in low for sp in skip_parts):
+                            continue
+                        candidate_paths.append(p)
+                    if candidate_paths:
+                        break
+            except Exception:
+                continue
+
+        if candidate_paths:
+            random.shuffle(candidate_paths)
+            for rel_path in candidate_paths[:6]:
+                if len(results) >= 2:
+                    break
+                furl = f"https://raw.githubusercontent.com/{repo}/{active_branch}/{rel_path}"
+                if furl in self.corpus.visited_urls or not _is_safe(furl):
+                    continue
+                try:
+                    fr = await client.get(furl, timeout=10)
+                    if fr.status_code == 200 and len(fr.text) >= 350:
+                        wrapped = f"File: {repo}/{rel_path}\nSource: GitHub ({active_branch})\n\n{fr.text[:13500]}"
+                        doc = self._ingest(furl, f"Code: {repo}/{rel_path}", "github", wrapped)
+                        if doc:
+                            results.append(doc)
+                except Exception:
+                    continue
+
+        # 2. Also fetch README.md if not already visited
+        for branch in (active_branch, "main", "master"):
             url = f"https://raw.githubusercontent.com/{repo}/{branch}/README.md"
             if url in self.corpus.visited_urls:
                 continue
@@ -806,12 +856,13 @@ class CuratedCrawler:
                     text = re.sub(r"!\[.*?\]\(.*?\)", "", text)
                     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
                     text = re.sub(r"<.*?>", " ", text)
-                    doc  = self._ingest(url, f"README: {repo}", "github", text)
+                    doc = self._ingest(url, f"README: {repo}", "github", text)
                     if doc:
-                        return [doc]
+                        results.append(doc)
+                        break
             except Exception:
                 pass
-        return []
+        return results
 
     # ------------------------------------------------------------------
     # Source 8: News RSS (BBC Technology + Science, NYT Tech)

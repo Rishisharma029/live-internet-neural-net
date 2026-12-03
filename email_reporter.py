@@ -234,6 +234,10 @@ def _trim_state_for_cloud(state: dict) -> dict:
             "step": bpe.get("step"),
             "ema_loss": bpe.get("ema_loss"),
         },
+        "code_benchmark": {
+            "best_pass_pct": (state.get("code_benchmark") or {}).get("best_pass_pct"),
+            "latest": (state.get("code_benchmark") or {}).get("latest"),
+        },
         "gemini": {"configured": gemini.get("configured"), "model": gemini.get("model")},
         "grok": {
             "configured": grok.get("configured"),
@@ -944,9 +948,20 @@ def _render_online_sections(snapshot: dict) -> tuple[str, str, str]:
         "<td style='padding:7px 10px;border:1px solid #cbd5e1;font-weight:600;'>AI Bridges &amp; Labs</td>"
         f"<td style='padding:7px 10px;border:1px solid #cbd5e1;'>LoRA: <code>"
         f"{html.escape(str(lora.get('status', 'idle')))}</code> (step {_fmt_num(lora.get('step', 0))}) &bull; "
-        f"BPE (2048): <code>{html.escape(str(bpe.get('status', 'idle')))}</code> (step {_fmt_num(bpe.get('step', 0))})"
+        f"BPE ({_fmt_num(bpe.get('vocab_size', 4096))}): "
+        f"<code>{html.escape(str(bpe.get('status', 'idle')))}</code> (step {_fmt_num(bpe.get('step', 0))})"
         f" &bull; Gemini: <strong>{'Ready' if gemini.get('configured') else 'Off'}</strong>"
-        f" &bull; Grok Cycles: <strong>{_fmt_num(grok.get('cycles_completed', 0))}</strong></td></tr>"
+        f" &bull; Grok Cycles: <strong>{_fmt_num(grok.get('cycles_completed', 0))}</strong>"
+        + (
+            " &bull; Code Pass@1: <strong>"
+            + _fmt_num(((st.get("code_benchmark") or {}).get("latest") or {}).get("pass_at_1_pct"), 1)
+            + "%</strong> (Syntax "
+            + _fmt_num(((st.get("code_benchmark") or {}).get("latest") or {}).get("syntax_ok_pct"), 0)
+            + "%)"
+            if ((st.get("code_benchmark") or {}).get("latest"))
+            else ""
+        )
+        + "</td></tr>"
         "</tbody></table>"
         "<h2 style='margin:20px 0 10px 0;font-size:15.5px;color:#0f172a;"
         "border-bottom:2px solid #e2e8f0;padding-bottom:5px;'>"

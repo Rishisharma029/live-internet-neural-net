@@ -202,23 +202,28 @@ class BPEExperimentEngine:
         torch.save(payload, tmp)
         os.replace(tmp, self.ckpt_path)
 
-    def train_tokenizer(self, max_docs: int = 200) -> Tokenizer:
-        """Train Byte-Level BPE tokenizer strictly on non-benchmark archive documents."""
+    def train_tokenizer(self, max_docs: int = 240) -> Tokenizer:
+        """Train Byte-Level BPE tokenizer (with FIM specials) strictly on non-benchmark archive text."""
+        import hashlib
         bench_hashes, bench_urls = self.benchmark.exclusion_sets()
-        rows = self.archive.sample_training_texts(limit=max_docs)
+        rows: list[dict] = []
+        for src in ("github", "stackexchange", "local", "arxiv", None):
+            rows.extend(self.archive.sample_training_texts(limit=max(24, max_docs // 5), source=src))
+        seen_ids: set[str] = set()
         texts: list[str] = []
         for r in rows:
             u = r.get("url", "")
-            if u in bench_urls:
+            if u in bench_urls or u in seen_ids:
                 continue
+            seen_ids.add(u)
             txt = (r.get("text") or "").strip()
             if len(txt) >= 120:
-                import hashlib
-                h = hashlib.sha256(txt.encode("utf-8", errors="ignore")).hexdigest()
+                h = hashlib.sha256(txt.encode("utf-8", errors="ignore")).hexdigest()[:24]
                 if h not in bench_hashes:
                     texts.append(txt[:8000])
         if not texts:
             texts = [
+                "def forward(self, x):\n    return self.proj(x)\n"
                 "Transformers use multi-head self-attention and rotary position embeddings to process text. "
                 "Neural networks optimize cross-entropy loss with gradient descent and weight decay.\n"
             ] * 8
@@ -229,12 +234,54 @@ class BPEExperimentEngine:
         trainer = BpeTrainer(
             vocab_size=self.vocab_size,
             min_frequency=2,
-            special_tokens=["<pad>", "<unk>", "<bos>"],
+            special_tokens=[
+                "<pad>", "<unk>", "<bos>",
+                "<fim_prefix>", "<fim_middle>", "<fim_suffix>", "<code/>",
+            ],
         )
         tok.train_from_iterator(texts, trainer=trainer)
         self.tok_path.parent.mkdir(parents=True, exist_ok=True)
         tok.save(str(self.tok_path))
         return tok
+
+    def _fim_special_ids(self) -> tuple[int, int, int] | None:
+        if self.tokenizer is None:
+            return None
+        fp = self.tokenizer.token_to_id("<fim_prefix>")
+        fm = self.tokenizer.token_to_id("<fim_middle>")
+        fs = self.tokenizer.token_to_id("<fim_suffix>")
+        if fp is None or fm is None or fs is None:
+            return None
+        return int(fp), int(fm), int(fs)
+
+    def complete_code(self, prefix: str, suffix: str = "", max_new_tokens: int = 48) -> str:
+        """Complete code left-to-right or Fill-in-the-Middle using ExperimentalBPENet."""
+        with self._lock:
+            self.ensure_initialized()
+            assert self.tokenizer is not None and self.model is not None
+            fim = self._fim_special_ids()
+            if suffix.strip() and fim is not None:
+                fp, fm, fs = fim
+                p_ids = self.tokenizer.encode(prefix).ids[-140:]
+                s_ids = self.tokenizer.encode(suffix).ids[:80]
+                ids = [fp] + p_ids + [fs] + s_ids + [fm]
+                ctx = torch.tensor(ids[-self.model.CTX:], dtype=torch.long).unsqueeze(0)
+                was_t = self.model.training
+                self.model.eval()
+                generated: list[int] = []
+                with torch.no_grad():
+                    for _ in range(max_new_tokens):
+                        logits = self.model(ctx[:, -self.model.CTX:])[0, -1]
+                        probs = F.softmax(logits / 0.35, dim=-1)
+                        next_id = int(torch.multinomial(probs, 1).item())
+                        if next_id in (0, 2, fp, fm, fs):
+                            break
+                        generated.append(next_id)
+                        ctx = torch.cat([ctx, torch.tensor([[next_id]], dtype=torch.long)], dim=1)
+                if was_t:
+                    self.model.train()
+                return self.tokenizer.decode(generated)
+            return self.model.generate(self.tokenizer, prefix, max_new_tokens=max_new_tokens, temperature=0.35)
 
     def ensure_initialized(self) -> None:
         if self.tokenizer is None:
@@ -358,6 +405,7 @@ class BPEExperimentEngine:
             self.model.train()
             batch_sz = 4
             ctx = self.model.ctx_len
+            fim_ids = self._fim_special_ids()
             for _ in range(max(1, min(120, int(train_steps)))):
                 xs: list[torch.Tensor] = []
                 ys: list[torch.Tensor] = []
@@ -367,7 +415,6 @@ class BPEExperimentEngine:
                         s = random.randint(0, len(seq) - ctx - 1)
                         ch = seq[s : s + ctx + 1]
                     else:
-                        # Pack multiple sequences cleanly
                         parts = [seq]
                         cur = len(seq)
                         while cur < ctx + 1:
@@ -375,6 +422,21 @@ class BPEExperimentEngine:
                             parts.append(ex)
                             cur += len(ex)
                         ch = torch.cat(parts)[: ctx + 1]
+                    # 25% Fill-in-the-Middle (FIM) objective so subword model learns in-file code completion
+                    if fim_ids is not None and len(ch) >= 24 and random.random() < 0.25:
+                        fp, fm, fs = fim_ids
+                        p1 = random.randint(4, max(5, len(ch) // 3))
+                        p2 = random.randint(p1 + 4, max(p1 + 5, (2 * len(ch)) // 3))
+                        reordered = torch.cat([
+                            torch.tensor([fp], dtype=torch.long),
+                            ch[:p1],
+                            torch.tensor([fs], dtype=torch.long),
+                            ch[p2:],
+                            torch.tensor([fm], dtype=torch.long),
+                            ch[p1:p2],
+                        ])
+                        if len(reordered) >= ctx + 1:
+                            ch = reordered[: ctx + 1]
                     xs.append(ch[:-1])
                     ys.append(ch[1:])
                 xb = torch.stack(xs)

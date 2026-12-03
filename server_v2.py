@@ -17,32 +17,35 @@ from archive_db import KnowledgeArchive
 from benchmark_eval import FixedBenchmarkSuite
 from bpe_experiment import BPEExperimentEngine
 from brain_v2 import InternetNetV2, LiveTrainerV2, WebCorpus
+from code_eval import CodingBenchmarkSuite
 from curated import CuratedCrawler
 from gemini_bridge import GeminiWebNetAgent
 from grok_trainer import GrokWebNetTrainer
 from lora_engine import LiveLoRAEngine
-from utility_suite import fast_complete, ingest_local_directory, neural_compress, score_text
+from utility_suite import analyze_code, fast_complete, ingest_local_directory, neural_compress, score_text
 
-BASE_DIR      = Path(__file__).resolve().parent
-STATIC_DIR    = BASE_DIR / "static"
-CKPT_PATH     = BASE_DIR / "checkpoints" / "webnet_v2.pt"
-ARCHIVE_PATH  = BASE_DIR / "data" / "webnet_archive.db"
-LORA_CKPT     = BASE_DIR / "checkpoints" / "smollm2_lora.pt"
-BENCH_PATH    = BASE_DIR / "data" / "fixed_benchmark.json"
-BPE_TOK_PATH  = BASE_DIR / "data" / "bpe_2048.json"
-BPE_CKPT_PATH = BASE_DIR / "checkpoints" / "webnet_bpe_exp.pt"
-ENV_PATH      = BASE_DIR / ".env"
+BASE_DIR        = Path(__file__).resolve().parent
+STATIC_DIR      = BASE_DIR / "static"
+CKPT_PATH       = BASE_DIR / "checkpoints" / "webnet_v2.pt"
+ARCHIVE_PATH    = BASE_DIR / "data" / "webnet_archive.db"
+LORA_CKPT       = BASE_DIR / "checkpoints" / "smollm2_lora.pt"
+BENCH_PATH      = BASE_DIR / "data" / "fixed_benchmark.json"
+CODE_BENCH_PATH = BASE_DIR / "data" / "coding_benchmark.json"
+BPE_TOK_PATH    = BASE_DIR / "data" / "bpe_4096.json"
+BPE_CKPT_PATH   = BASE_DIR / "checkpoints" / "webnet_bpe_exp.pt"
+ENV_PATH        = BASE_DIR / ".env"
 
-archive   = KnowledgeArchive(ARCHIVE_PATH)
-benchmark = FixedBenchmarkSuite(BENCH_PATH)
-corpus    = WebCorpus(max_docs=240)
+archive    = KnowledgeArchive(ARCHIVE_PATH)
+benchmark  = FixedBenchmarkSuite(BENCH_PATH)
+code_bench = CodingBenchmarkSuite(CODE_BENCH_PATH)
+corpus     = WebCorpus(max_docs=240)
 corpus.set_archive(archive)
 crawler   = CuratedCrawler(corpus)
 trainer   = LiveTrainerV2(corpus=corpus, crawler=crawler, benchmark=benchmark)
 trainer.set_checkpoint_path(CKPT_PATH)
 lora_engine = LiveLoRAEngine(archive=archive, ckpt_path=LORA_CKPT)
 bpe_exp   = BPEExperimentEngine(
-    archive=archive, benchmark=benchmark, tok_path=BPE_TOK_PATH, ckpt_path=BPE_CKPT_PATH
+    archive=archive, benchmark=benchmark, tok_path=BPE_TOK_PATH, ckpt_path=BPE_CKPT_PATH, vocab_size=4096
 )
 
 clients: set[WebSocket] = set()
@@ -116,9 +119,25 @@ class LocalDirRequest(BaseModel):
 
 class CompleteRequest(BaseModel):
     prefix: str
+    suffix: str = ""
     engine: str = "auto"
     max_chars: int = 48
     greedy: bool = True
+
+class CodeAssistRequest(BaseModel):
+    task: str = "generate"
+    prompt: str
+    code_context: str = ""
+    tests_code: str = ""
+    verify: bool = True
+    learn_if_verified: bool = False
+
+class CodeAnalyzeRequest(BaseModel):
+    code: str
+    tests_code: str = ""
+
+class CodeBenchRunRequest(BaseModel):
+    engine: str = "auto"
 
 class LoRATrainRequest(BaseModel):
     steps: int = 6
@@ -290,6 +309,7 @@ def _current_telemetry() -> dict:
     base["archive_stats"] = _get_archive_stats()
     base["fixed_benchmark"] = trainer.fixed_benchmark
     base["regression_alert"] = trainer.regression_alert
+    base["code_benchmark"] = code_bench.state_summary()
     base["bpe_experiment"] = bpe_exp.state_summary()
     base["domain_boosts"] = dict(corpus._domain_boosts)
     base["gemini"] = gemini_agent.state_summary()
@@ -345,6 +365,7 @@ async def _broadcast_loop() -> None:
                     payload["archive_stats"] = a_stats
                     payload["fixed_benchmark"] = trainer.fixed_benchmark
                     payload["regression_alert"] = trainer.regression_alert
+                    payload["code_benchmark"] = code_bench.state_summary()
                     payload["bpe_experiment"] = bpe_exp.state_summary()
                     payload["gemini"] = gemini_agent.state_summary()
                     payload["grok"] = grok_trainer.state_summary()
@@ -375,6 +396,8 @@ async def lifespan(_: FastAPI):
     await asyncio.to_thread(archive.backfill_from_docs, list(corpus.docs))
     trainer.start()
     lora_engine.start_background_loop()
+    if lora_engine.has_local_cache():
+        lora_engine.load_async()
     bpe_exp.start_background_loop(trainer)
     grok_trainer.start_background_loop()
     if len(corpus.docs) > 0 and trainer.val_metrics is None:
@@ -653,11 +676,75 @@ async def local_ingest_endpoint(req: LocalDirRequest):
     return await asyncio.to_thread(ingest_local_directory, corpus, crawler, target, req.max_files)
 
 
+@app.get("/api/code/benchmark")
+async def code_benchmark_get_endpoint():
+    return code_bench.state_summary()
+
+
+@app.post("/api/code/benchmark/run")
+async def code_benchmark_run_endpoint(req: CodeBenchRunRequest):
+    eng = (req.engine or "auto").lower().strip()
+    if eng == "lora" or (eng == "auto" and lora_engine.status == "ready"):
+        return code_bench.run_async(
+            lora_engine.generate_code_solution,
+            engine_name=f"SmolLM2-135M+LoRA (step {lora_engine.step})",
+            step=lora_engine.step,
+        )
+    if eng == "bpe" and bpe_exp.model is not None and bpe_exp.tokenizer is not None:
+        return code_bench.run_async(
+            lambda p: bpe_exp.complete_code(p, max_new_tokens=64),
+            engine_name=f"ExperimentalBPENet-{bpe_exp.vocab_size} (step {bpe_exp.step})",
+            step=bpe_exp.step,
+        )
+
+    def _char_gen(p: str) -> str:
+        res = fast_complete(trainer, p, max_chars=96, greedy=True)
+        return str(res.get("completion") or "")
+
+    return code_bench.run_async(
+        _char_gen,
+        engine_name=f"InternetNetV2-char (step {trainer.step})",
+        step=trainer.step,
+    )
+
+
+@app.post("/api/code/assist")
+async def code_assist_endpoint(req: CodeAssistRequest):
+    return await asyncio.to_thread(
+        lora_engine.code_assist,
+        req.task,
+        req.prompt,
+        req.code_context,
+        req.tests_code,
+        req.verify,
+        req.learn_if_verified,
+    )
+
+
+@app.post("/api/code/analyze")
+async def code_analyze_endpoint(req: CodeAnalyzeRequest):
+    return await asyncio.to_thread(analyze_code, trainer, req.code, req.tests_code)
+
+
 @app.post("/api/complete")
 async def complete_endpoint(req: CompleteRequest):
-    use_lora = (req.engine == "lora") or (req.engine == "auto" and lora_engine.status == "ready")
+    eng = (req.engine or "auto").lower().strip()
+    use_lora = (eng == "lora") or (eng == "auto" and lora_engine.status == "ready")
     if use_lora and lora_engine.status == "ready":
         return await asyncio.to_thread(lora_engine.smart_complete, req.prefix)
+    if eng == "bpe" or (eng == "auto" and bpe_exp.model is not None and req.suffix.strip()):
+        def _bpe_comp():
+            import time as _t
+            t0 = _t.perf_counter()
+            out = bpe_exp.complete_code(req.prefix, suffix=req.suffix, max_new_tokens=max(8, req.max_chars // 2))
+            return {
+                "ok": True,
+                "completion": out,
+                "ms": round((_t.perf_counter() - t0) * 1000.0, 1),
+                "step": bpe_exp.step,
+                "engine": f"bpe-{bpe_exp.vocab_size} (s{bpe_exp.step})",
+            }
+        return await asyncio.to_thread(_bpe_comp)
     return await asyncio.to_thread(fast_complete, trainer, req.prefix, req.max_chars, req.greedy)
 
 

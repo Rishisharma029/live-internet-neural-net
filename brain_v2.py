@@ -84,8 +84,67 @@ _COMMON_EN = set(
 )
 
 
-def quality_breakdown(text: str) -> dict:
-    """Detailed non-simulated quality decomposition for curated corpus filtering."""
+_CODE_MARKERS_RE = re.compile(
+    r"(?:^\s*(?:def|async\s+def|class|import|from\s+\w+\s+import|function|export\s+(?:default\s+)?function|"
+    r"interface\s+\w+|type\s+\w+\s*=|fn\s+\w+|pub\s+fn|struct\s+\w+|impl\s+\w+|SELECT\s+.+\s+FROM|"
+    r"CREATE\s+TABLE|package\s+\w+|func\s+\w+)\b)",
+    re.MULTILINE,
+)
+
+
+def _code_quality_breakdown(text: str, source: str = "") -> dict | None:
+    """Detect real programming/markup source files so valid code is never dropped as non-English prose."""
+    import ast as _ast
+
+    n = len(text)
+    if n < 120:
+        return None
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 4:
+        return None
+    marker_hits = len(_CODE_MARKERS_RE.findall(text))
+    sym_chars = sum(c in "{}()[];:=<>+-*/_." for c in text)
+    sym_ratio = sym_chars / max(1, n)
+    is_code_src = source in ("github", "local", "stackexchange")
+    if marker_hits < (1 if is_code_src else 2) and not (is_code_src and sym_ratio >= 0.06 and marker_hits >= 1):
+        return None
+
+    # Bonus if valid Python AST parses cleanly (strip optional File/Title header lines if present)
+    ast_ok = False
+    code_body = text
+    if lines[0].startswith(("File: ", "Title: ")) and "\n\n" in text:
+        code_body = text.split("\n\n", 1)[1]
+    if "def " in code_body or "class " in code_body or "import " in code_body:
+        try:
+            _ast.parse(code_body)
+            ast_ok = True
+        except SyntaxError:
+            ast_ok = False
+
+    alpha_ratio = sum(c.isalpha() for c in text) / max(1, n)
+    tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]{1,32}", text)
+    if len(tokens) < 12:
+        return None
+    richness = min(1.0, len(set(tokens)) / (len(tokens) ** 0.72) * 0.34)
+    base = 0.52 + min(0.24, marker_hits * 0.03) + (0.14 if ast_ok else 0.0) + min(0.10, richness * 0.12)
+    score = round(max(0.45, min(0.98, base)), 4)
+    return {
+        "score": score,
+        "alpha_ratio": round(alpha_ratio, 3),
+        "en_ratio": 0.0,
+        "richness": round(richness, 3),
+        "chars": n,
+        "is_code": True,
+        "ast_valid": ast_ok,
+    }
+
+
+def quality_breakdown(text: str, source: str = "") -> dict:
+    """Detailed non-simulated quality decomposition for curated prose & source-code filtering."""
+    code_qb = _code_quality_breakdown(text, source=source)
+    if code_qb is not None:
+        return code_qb
+
     n = len(text)
     if n < 300:
         return {"score": 0.0, "alpha_ratio": 0.0, "en_ratio": 0.0, "richness": 0.0, "chars": n}
@@ -109,9 +168,9 @@ def quality_breakdown(text: str) -> dict:
     }
 
 
-def quality_score(text: str) -> float:
-    """Return 0.0 (reject) or 0.0-1.0 (quality) for a cleaned text string."""
-    return quality_breakdown(text)["score"]
+def quality_score(text: str, source: str = "") -> float:
+    """Return 0.0 (reject) or 0.0-1.0 (quality) for a cleaned text or code string."""
+    return quality_breakdown(text, source=source)["score"]
 
 
 # ---------------------------------------------------------------------------
@@ -631,6 +690,7 @@ class WebDocument:
     is_val_only:   bool  = False
     published_at:  str   = ""
     license_name:  str   = ""
+    last_loss:     float | None = None
 
     def summary(self) -> dict:
         return {
@@ -741,7 +801,7 @@ class WebCorpus:
         license_name: str = "",
     ) -> WebDocument | None:
         text = clean_text(raw_text)
-        qb   = quality_breakdown(text)
+        qb   = quality_breakdown(text, source=source)
         q    = qb["score"]
         if q == 0.0:
             if source == "local" and len(text) >= 120:
@@ -903,11 +963,25 @@ class WebCorpus:
         primary = docs_list[-1]
         recent  = docs_list[-min(6, len(docs_list)):]
 
-        # Quality + anti-oversampling + benchmark-guided domain balance curriculum weights
+        # Quality + anti-oversampling + domain boost + surprise-replay curriculum weights
         with self.lock:
             dom_boosts = dict(self._domain_boosts)
+
+        def _surprise_factor(d: WebDocument) -> float:
+            if d.last_loss is None:
+                return 1.15  # slight exploration bonus for unmeasured docs
+            if 1.1 <= d.last_loss <= 3.6:
+                return min(1.55, 0.85 + 0.22 * d.last_loss)
+            if d.last_loss < 0.75:
+                return 0.75  # already well-learned; down-weight slightly
+            return 0.90      # extreme outlier loss; avoid noise chasing
+
         weights = [
-            (d.quality * dom_boosts.get(infer_macro_domain(d.source, d.url), 1.0))
+            (
+                d.quality
+                * dom_boosts.get(infer_macro_domain(d.source, d.url), 1.0)
+                * _surprise_factor(d)
+            )
             / math.sqrt(1.0 + 0.12 * d.times_sampled)
             for d in docs_list
         ]
@@ -1587,6 +1661,7 @@ class LiveTrainerV2:
             z_loss = 1e-4 * (torch.logsumexp(logits.float(), dim=-1) ** 2).mean()
             loss = ce_loss + z_loss
             loss_val = float(ce_loss.item())
+            doc.last_loss = loss_val if doc.last_loss is None else (0.7 * doc.last_loss + 0.3 * loss_val)
             self.last_z_loss = float(z_loss.item())
             self.last_max_logit = float(logits.detach().abs().max().item())
             acc_val  = float((logits.argmax(-1) == y).float().mean().item())

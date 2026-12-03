@@ -660,6 +660,7 @@ function buildFullCloudReportData(stateDoc, nowSec) {
   var valMetrics = st.val_metrics || {};
   var lora = st.lora || {};
   var bpe = st.bpe_experiment || {};
+  var cbLatest = (st.code_benchmark || {}).latest || null;
   var gemini = st.gemini || {};
   var grok = st.grok || {};
   var boosts = st.domain_boosts || {};
@@ -777,7 +778,7 @@ function buildFullCloudReportData(stateDoc, nowSec) {
     "<tr><td style='padding:7px 10px;border:1px solid #cbd5e1;font-weight:600;'>Logits &amp; Generalization</td>" +
     "<td style='padding:7px 10px;border:1px solid #cbd5e1;'>Z-Loss: <strong>" + _fmtNum(st.z_loss, 5) + "</strong> &bull; Max |Logit|: <strong>" + _fmtNum(st.max_logit, 2) + "</strong> &bull; BPC/PPL: <strong>" + _fmtNum(st.bpc, 3) + " / " + _fmtNum(st.perplexity, 2) + "</strong></td></tr>" +
     "<tr style='background:#f8fafc;'><td style='padding:7px 10px;border:1px solid #cbd5e1;font-weight:600;'>AI Bridges &amp; Labs</td>" +
-    "<td style='padding:7px 10px;border:1px solid #cbd5e1;'>LoRA: <code>" + _esc(lora.status || "idle") + "</code> (step " + _fmtInt(lora.step || 0) + ") &bull; BPE (2048): <code>" + _esc(bpe.status || "idle") + "</code> (step " + _fmtInt(bpe.step || 0) + ") &bull; Gemini: <strong>" + (gemini.configured ? "Ready" : "Off") + "</strong> &bull; Grok Cycles: <strong>" + _fmtInt(grok.cycles_completed || 0) + "</strong></td></tr>" +
+    "<td style='padding:7px 10px;border:1px solid #cbd5e1;'>LoRA: <code>" + _esc(lora.status || "idle") + "</code> (step " + _fmtInt(lora.step || 0) + ") &bull; BPE (" + _fmtInt(bpe.vocab_size || 4096) + "): <code>" + _esc(bpe.status || "idle") + "</code> (step " + _fmtInt(bpe.step || 0) + ") &bull; Gemini: <strong>" + (gemini.configured ? "Ready" : "Off") + "</strong> &bull; Grok Cycles: <strong>" + _fmtInt(grok.cycles_completed || 0) + "</strong>" + (cbLatest ? (" &bull; Code Pass@1: <strong>" + _fmtNum(cbLatest.pass_at_1_pct, 1) + "%</strong> (Syntax " + _fmtNum(cbLatest.syntax_ok_pct, 0) + "%)") : "") + "</td></tr>" +
     "</tbody></table>";
 
   var domains = bm.domains || [];

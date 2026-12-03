@@ -2141,6 +2141,9 @@
     if (tel && tel.bpe_experiment) {
       renderBpeState(tel.bpe_experiment);
     }
+    if (tel && tel.code_benchmark) {
+      renderCodeBenchBadge(tel.code_benchmark);
+    }
     if (tel && tel.gemini) {
       renderGeminiState(tel.gemini);
     }
@@ -2526,6 +2529,113 @@
 
   $('selfResetRunBtn')?.addEventListener('click', () => {
     apiPost('/api/control', { action: 'reset_crawl_run' });
+  });
+
+  function renderCodeBenchBadge(cb) {
+    if (!cb || !$('codeBenchBadge')) return;
+    const latest = cb.latest;
+    if (!latest) {
+      $('codeBenchBadge').textContent = `${Number(cb.best_pass_pct || 0).toFixed(0)}% best pass@1`;
+      return;
+    }
+    $('codeBenchBadge').textContent = `${Number(latest.pass_at_1_pct || 0).toFixed(1)}% pass@1`;
+    if ($('codeBenchMeta')) {
+      $('codeBenchMeta').textContent =
+        `${escHtml(latest.engine || 'engine')} · syntax ${Number(latest.syntax_ok_pct || 0).toFixed(0)}% · ${latest.passed_count || 0}/${latest.total || 12} passed (${latest.duration_sec || 0}s)`;
+    }
+  }
+
+  $('codeAssistBtn')?.addEventListener('click', async () => {
+    const task = $('codeTaskSel')?.value || 'generate';
+    const prompt = $('codePromptInp')?.value.trim() || '';
+    const code_context = $('codeCtxInp')?.value || '';
+    const tests_code = $('codeTestsInp')?.value || '';
+    const learn_if_verified = Boolean($('codeLearnChk')?.checked);
+    $('codeOutput').innerHTML = '<span class="muted">Synthesizing code &amp; running real Python AST + unit-test verifier…</span>';
+    try {
+      const res = await apiPost('/api/code/assist', {
+        task, prompt, code_context, tests_code, verify: true, learn_if_verified,
+      });
+      if (!res.ok) {
+        $('codeOutput').textContent = res.error || 'Code assist failed.';
+        return;
+      }
+      const v = res.verification;
+      const vBadge = v
+        ? `<span class="ev-badge ${v.tests_passed ? 'strong' : (v.syntax_ok ? 'moderate' : 'weak')}">` +
+          `${v.tests_passed ? 'VERIFIED PASS' : (v.syntax_ok ? 'SYNTAX OK / TEST FAIL' : 'SYNTAX ERR')}` +
+          `${res.learned_verified ? ' · LoRA LEARNED' : ''}</span>`
+        : '';
+      const errLine = v && !v.tests_passed && v.stderr ? `<div class="mono-sm" style="color:var(--neg);margin-top:6px">${escHtml(v.stderr)}</div>` : '';
+      $('codeOutput').innerHTML =
+        `<div class="tool-bar" style="margin-bottom:6px">${vBadge}<span class="mono-sm">${escHtml(res.model_used || '')}${res.ms ? ` · ${res.ms} ms` : ''}</span></div>` +
+        `<pre class="mono" style="white-space:pre-wrap;margin:0">${escHtml(res.answer || '')}</pre>${errLine}`;
+    } catch (_) {
+      $('codeOutput').textContent = 'Request to /api/code/assist failed.';
+    }
+  });
+
+  $('codeAnalyzeBtn')?.addEventListener('click', async () => {
+    const code = $('codeCtxInp')?.value || '';
+    const tests_code = $('codeTestsInp')?.value || '';
+    if (!code.trim()) {
+      $('codeOutput').textContent = 'Paste Python code in the left box to analyze & test.';
+      return;
+    }
+    $('codeOutput').innerHTML = '<span class="muted">Running AST inspector, subprocess tests &amp; WebNet line scorer…</span>';
+    const res = await apiPost('/api/code/analyze', { code, tests_code });
+    const v = res.verification || {};
+    const p = res.perplexity_score || {};
+    const statusCls = v.tests_passed ? 'strong' : (v.syntax_ok ? 'moderate' : 'weak');
+    $('codeOutput').innerHTML =
+      `<div class="tool-bar" style="margin-bottom:6px"><span class="ev-badge ${statusCls}">${v.tests_passed ? 'AST & TESTS PASS' : (v.syntax_ok ? 'SYNTAX OK' : 'SYNTAX ERROR')}</span>` +
+      `<span class="mono-sm">Functions: ${escHtml((v.functions || []).join(', ') || 'none')} · Branches: ${v.branches || 0}${p.ok ? ` · WebNet BPC: ${p.bpc}` : ''}</span></div>` +
+      (v.stderr ? `<div class="mono-sm" style="color:var(--neg)">${escHtml(v.stderr)}</div>` : '<div class="mono-sm" style="color:var(--pos)">Clean syntax &amp; isolated execution verified.</div>');
+  });
+
+  let codeBenchPoll = null;
+  function renderCodeBenchResults(cb) {
+    if (!cb) return;
+    renderCodeBenchBadge(cb);
+    const l = cb.latest;
+    if (!l || !$('codeOutput')) return;
+    const rows = (l.problems || []).map((pr) =>
+      `<span class="ev-badge ${pr.passed ? 'strong' : (pr.syntax_ok ? 'moderate' : 'weak')}" style="margin:2px">${escHtml(pr.fn_name)}: ${pr.passed ? 'PASS' : (pr.syntax_ok ? 'FAIL' : 'SYNTAX')}</span>`
+    ).join('');
+    $('codeOutput').innerHTML =
+      `<div class="kpi-strip"><div class="kpi-mini"><div class="kpi-mini-lbl">Syntax OK</div><div class="kpi-mini-val">${Number(l.syntax_ok_pct || 0).toFixed(1)}%</div></div>` +
+      `<div class="kpi-mini"><div class="kpi-mini-lbl">Real Pass@1</div><div class="kpi-mini-val" style="color:var(--pos)">${Number(l.pass_at_1_pct || 0).toFixed(1)}%</div></div>` +
+      `<div class="kpi-mini"><div class="kpi-mini-lbl">Passed Tasks</div><div class="kpi-mini-val">${l.passed_count || 0}/${l.total || 12}</div></div>` +
+      `<div class="kpi-mini"><div class="kpi-mini-lbl">Duration</div><div class="kpi-mini-val">${l.duration_sec || 0}s</div></div></div>` +
+      `<div class="q-chips">${rows}</div>`;
+  }
+
+  $('codeBenchRunBtn')?.addEventListener('click', async () => {
+    const btn = $('codeBenchRunBtn');
+    if (btn) btn.disabled = true;
+    $('codeOutput').innerHTML = '<span class="muted">Evaluating 12 locked Python unit-test tasks in isolated subprocesses…</span>';
+    try {
+      await apiPost('/api/code/benchmark/run', { engine: 'auto' });
+      if (codeBenchPoll) clearInterval(codeBenchPoll);
+      codeBenchPoll = setInterval(async () => {
+        try {
+          const st = await fetch('/api/code/benchmark').then((r) => r.json());
+          if (st.status !== 'running') {
+            clearInterval(codeBenchPoll);
+            codeBenchPoll = null;
+            if (btn) btn.disabled = false;
+            if (st.error) {
+              $('codeOutput').textContent = `Benchmark error: ${st.error}`;
+            } else {
+              renderCodeBenchResults(st);
+            }
+          }
+        } catch (_) {}
+      }, 1500);
+    } catch (_) {
+      $('codeOutput').textContent = 'Coding benchmark run failed.';
+      if (btn) btn.disabled = false;
+    }
   });
 
   // Load initial Research Assistant digest, autocomplete, and BPE state since it is default primary tab

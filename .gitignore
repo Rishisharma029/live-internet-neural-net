@@ -15,13 +15,16 @@ env/
 *.pem
 *.key
 *.pfx
+credentials.json
+secrets.json
 
-# Large binary PyTorch checkpoints & temp weights (generated at runtime)
+# Large binary PyTorch checkpoints, GGUF weights & temp artifacts
 checkpoints/
 *.pt
 *.pth
 *.safetensors
 *.bin
+*.gguf
 *.tmp
 
 # Live SQLite knowledge archive, WAL journals & runtime state
@@ -32,11 +35,18 @@ data/
 *.sqlite
 *.sqlite3
 
-# Runtime logs & PID tracking files
+# Runtime logs, scratch, coverage & PID tracking files
 logs/
+scratch/
+htmlcov/
+.coverage
+coverage.xml
 *.log
 *.log.*
 *.pid
+*.bak
+*.orig
+*.swp
 
 # OS & editor artifacts
 .DS_Store

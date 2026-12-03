@@ -5,10 +5,11 @@
 [![Python 3.14+](https://img.shields.io/badge/Python-3.14+-3776ab?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![PyTorch CPU](https://img.shields.io/badge/PyTorch-2.13%2Bcpu-ee4c2c?style=flat-square&logo=pytorch&logoColor=white)](https://pytorch.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-WebSocket%20%2B%20REST-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
-[![Pytest](https://img.shields.io/badge/Tests-22%20Passing-4cc38a?style=flat-square)](#testing--verification)
+[![Pytest](https://img.shields.io/badge/Tests-28%20Passing-4cc38a?style=flat-square)](#testing--verification)
+[![Security](https://img.shields.io/badge/Security-Policy%20Included-1f6feb?style=flat-square)](./SECURITY.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](./LICENSE)
 
-**WebNet v2** continuously ingests quality-scored, deduplicated documents from **8 curated knowledge APIs** and an **RFC 9309 `robots.txt`-compliant open-web crawler** seeded across **200 public URLs** (plus live Hacker News discovery and optional local text/code directories). It trains a **10-block / 21-hidden-layer causal Transformer (`96d · 4h · 10L · ctx768`, 1,117,344 parameters)** in real time on CPU, broadcasts live mechanistic interpretability telemetry (`23`-column network graph, `40` attention heads, Logit Lens depth predictions, and `2D SVD` embeddings) over WebSockets (`http://localhost:8000`), evaluates continuously against a **locked 16-passage unseen benchmark**, and runs autonomously 24/7 with Windows Task Scheduler + GitHub Actions cloud offline reporting.
+**WebNet v2** continuously ingests quality-scored prose **and AST-verified source code** from **8 curated knowledge APIs** (including real `.py`/`.ts`/`.js`/`.rs`/`.go`/`.sql` files via GitHub Trees API) and an **RFC 9309 `robots.txt`-compliant open-web crawler** seeded across **200 public URLs**. It trains a **10-block / 21-hidden-layer causal Transformer (`96d · 4h · 10L · ctx768`, 1,117,344 params)** with **surprise-weighted replay** and **domain-balanced eviction**, runs a **4,096-token Fill-in-the-Middle (FIM) BPE engine** (`ExperimentalBPENet`) plus **auto-cached `SmolLM2-135M-Instruct` pure-PyTorch LoRA & AST-verified Coding Assistant**, evaluates both **16 unseen fixed passages** and **12 isolated subprocess Python `pass@1` coding tasks**, and reports live across **Windows (`5m` tick + shutdown hook) + GitHub Actions + Google Apps Script**.
 
 ---
 
@@ -58,16 +59,16 @@ Measured from real CPU PyTorch checkpoints saved in [`docs/training_snapshot.jso
 ```mermaid
 flowchart TB
     subgraph Sources["1. Live Knowledge Sources"]
-        C1["8 Curated APIs<br/>arXiv, OpenAlex, Europe PMC, Wikipedia,<br/>StackExchange, GitHub, Gutenberg, News"]
+        C1["8 Curated APIs<br/>arXiv, OpenAlex, Europe PMC, Wikipedia,<br/>StackExchange, GitHub Code + READMEs, Gutenberg, News"]
         C2["WebNetBot/2.0 Open Crawler<br/>200 Seed URLs, Sitemaps, HN Live"]
-        C3["Safe Local Files Indexer<br/>utility_suite.py"]
+        C3["AST-Indexed Local Codebase<br/>utility_suite.py (symbols + snippets)"]
     end
 
-    subgraph Guard["2. Security & Hygiene Pipeline"]
+    subgraph Guard["2. Code-Aware Security & Hygiene Pipeline"]
         G1["SSRF DNS/IP & Redirect Guard<br/>is_safe_public_url()"]
         G2["RFC 9309 robots.txt & Backoff<br/>12s+ delay, 1.5 MB stream cap"]
-        G3["Quality Filter + Deduplication<br/>SHA-256 + 5-word Jaccard + Blocklist"]
-        G4["Domain-Balanced Admission<br/>Benchmark Exclusion & Val Split"]
+        G3["Code AST + Prose Quality Filter<br/>SHA-256 + 5-word Jaccard + Blocklist"]
+        G4["Domain-Balanced + Surprise Replay<br/>Benchmark Exclusion & Val Split"]
         G1 --> G2 --> G3 --> G4
     end
 
@@ -76,12 +77,13 @@ flowchart TB
         M2["SQLite WAL + FTS5 Archive<br/>data/webnet_archive.db"]
     end
 
-    subgraph Engines["4. PyTorch Models, Evals & AI Bridges"]
+    subgraph Engines["4. PyTorch Models, Real Verifiers & AI Bridges"]
         E1["InternetNetV2 (96d, 4h, 10L, ctx768)<br/>1,117,344 params + EMA Shadow"]
-        E2["FixedBenchmarkSuite (16 unseen docs)<br/>+ ExperimentalBPENet (2048 BPE)"]
-        E3["LiveLoRAEngine (SmolLM2-135M)<br/>Pure-PyTorch LoRA + Cited RAG"]
-        E4["GeminiWebNetAgent & GrokWebNetTrainer<br/>Live Tool Calling"]
+        E2["FixedBenchmark (16 docs) & CodingBenchmark (12 Pass@1 tasks)<br/>+ 4,096-token FIM ExperimentalBPENet"]
+        E3["LiveLoRAEngine (SmolLM2-135M Auto-Cached)<br/>Pure-PyTorch LoRA, Cited RAG & Verified Code Assist"]
+        E4["Isolated Python -I Verifier (code_eval.py)<br/>+ Gemini & Grok Live Bridges"]
         E1 --> E2
+        E3 --> E4
     end
 
     subgraph Server["5. FastAPI Server (localhost:8000)"]
@@ -173,7 +175,9 @@ flowchart TD
   - Evaluates **16 unseen passages** (`4` each in *Science & AI*, *Encyclopedia*, *Code & Tech*, *Literature*; `11,100` chars total) locked out via exclusion hashes so neither `WebCorpus` nor `LiveLoRAEngine` can train on benchmark passages.
   - Computes per-domain Loss, BPC, **Bits-Per-Byte (`BPB`)**, Perplexity, and Accuracy, firing `regression_alert` whenever new updates degrade held-out benchmark loss beyond threshold.
 - **Fair Char vs. Byte-Level BPE Comparison ([`bpe_experiment.py`](./bpe_experiment.py))**:
-  - Compares the 98-token character-level `InternetNetV2` (`96d · 4h · 10L · ctx768`, ~`1.12M` params) against `ExperimentalBPENet` (`96d · 4h · 8L · ctx256`, `2,048`-token Byte-Level BPE tokenizer trained on non-benchmark archive text, ~`1.08M` params) using vocabulary-invariant **Bits-Per-Byte (`BPB = total_NLL_nats / (ln(2) * total_utf8_bytes)`)** on the exact same 16 locked benchmark passages.
+  - Compares the 98-token character-level `InternetNetV2` (`96d · 4h · 10L · ctx768`, ~`1.12M` params) against `ExperimentalBPENet` (`96d · 4h · 8L · ctx256`, **`4,096`-token Byte-Level BPE + Fill-in-the-Middle (`<fim_prefix>`, `<fim_suffix>`, `<fim_middle>`)** trained on curated prose + source code) using vocabulary-invariant **Bits-Per-Byte (`BPB`)** on the exact same 16 locked benchmark passages.
+- **Real Subprocess Coding `Pass@1` Benchmark & AST Verifier ([`code_eval.py`](./code_eval.py))**:
+  - Evaluates **12 real algorithmic Python tasks** (e.g., `two_sum`, `binary_search`, `merge_intervals`, `valid_parentheses`, `flatten_list`, `longest_common_prefix`) by executing model completions against real hidden `assert` tests inside an **isolated `python -I` subprocess** (`2.5s` timeout, stripped env) alongside real `ast.parse()` diagnostics — **zero simulated accuracy metrics**.
 
 ---
 
@@ -241,9 +245,10 @@ flowchart TD
 | [`curated.py`](./curated.py) | `CuratedCrawler` cycling 8 curated public APIs + open-web crawler with source health/cooldowns & domain boost weights |
 | [`archive_db.py`](./archive_db.py) | SQLite WAL + FTS5 archive, hybrid TF-IDF search, attribution (`published_at`, `license`, `content_hash`), source removal & blocklist |
 | [`benchmark_eval.py`](./benchmark_eval.py) | `FixedBenchmarkSuite` (`16` unseen passages across 4 domains), exclusion hashes, per-domain metrics & regression alert |
-| [`bpe_experiment.py`](./bpe_experiment.py) | `ExperimentalBPENet` (`2048`-vocab Byte-Level BPE) and fair invariant BPB comparison vs. 98-char `InternetNetV2` |
-| [`lora_engine.py`](./lora_engine.py) | Pure-PyTorch `LoRALinear` on `SmolLM2-135M-Instruct` and strict-citation/abstention RAG assistant |
-| [`utility_suite.py`](./utility_suite.py) | Sliding-window CE anomaly scorer, lossless 32-bit arithmetic neural codec, safe local indexer, KV-cached autocomplete |
+| [`code_eval.py`](./code_eval.py) | Isolated `python -I` subprocess verifier (`ast.parse` + unit tests) and locked 12-task `Pass@1` Coding Benchmark |
+| [`bpe_experiment.py`](./bpe_experiment.py) | `ExperimentalBPENet` (`4,096`-vocab Byte-Level BPE + FIM special tokens) and fair invariant BPB comparison vs. 98-char `InternetNetV2` |
+| [`lora_engine.py`](./lora_engine.py) | Pure-PyTorch `LoRALinear` on auto-cached `SmolLM2-135M-Instruct`, FIM + code-weighted LoRA, cited RAG & verified Code Assistant |
+| [`utility_suite.py`](./utility_suite.py) | Sliding-window CE anomaly scorer, lossless 32-bit arithmetic codec, AST symbol local indexer, `analyze_code`, KV-cached autocomplete |
 | [`gemini_bridge.py`](./gemini_bridge.py) | Google Gemini API function-calling bridge directly wired to WebNet v2 tools |
 | [`grok_trainer.py`](./grok_trainer.py) | xAI Grok API autonomous curriculum teacher and domain-aware trainer |
 | [`server_v2.py`](./server_v2.py) | Dual-stack (`127.0.0.1` + `::1:8000`) FastAPI server, `/ws` broadcast, and full REST API |
@@ -256,7 +261,7 @@ flowchart TD
 | [`.github/workflows/pr_review.yml`](./.github/workflows/pr_review.yml) | Automated PR lint (`flake8`, syntax, secret guard, linked issue check) |
 | [`tests/`](./tests) | Automated unit & security regression tests (`test_crawler_and_safety.py`, `test_email_reporter.py`) |
 | [`static/`](./static) | Full-window dark engineering UI, HiDPI Canvas network/attention/Logit Lens/PCA visualizers & Applied Workbench |
-| [`PROCESS.md`](./PROCESS.md) & [`docs/training_snapshot.json`](./docs/training_snapshot.json) | Chronological engineering build log and sanitized live checkpoint telemetry export |
+| [`PROCESS.md`](./PROCESS.md), [`SECURITY.md`](./SECURITY.md) & [`docs/training_snapshot.json`](./docs/training_snapshot.json) | Engineering build log, security & sandbox policy, and sanitized live checkpoint telemetry export |
 
 ---
 
@@ -310,7 +315,7 @@ Run the automated test suite covering SSRF/redirect/XXE/gzip-bomb defenses, RFC 
 ```bash
 python -m pytest -v
 ```
-Latest verified run: **`22 passed`**.
+Latest verified run: **`28 passed`**.
 
 Run static checks:
 ```bash
@@ -330,7 +335,9 @@ python -m flake8 --max-line-length=120 --extend-ignore=E203,W503 --count email_r
 | `POST /api/crawl` & `GET /api/crawler/robots` | Enqueue public URL/topic into `WebNetBot/2.0` & inspect `robots.txt` cache, sitemaps, frontier, and rate-limit state |
 | `POST /api/predict` | Prompt Lab EMA generation (`max_new_tokens`, `temperature`, `top_p`, `top_k`, `rep_penalty`, `greedy`) |
 | `GET /api/benchmark` & `POST /api/benchmark/run` | View fixed 16-passage benchmark history, domain breakdown & regression alerts, or trigger evaluation |
-| `GET /api/experiment/bpe/state` & `POST /api/experiment/bpe/run` / `auto` | Inspect, step, or auto-train `ExperimentalBPENet` (`2048` BPE) vs. `InternetNetV2` on BPB |
+| `GET /api/code/benchmark` & `POST /api/code/benchmark/run` | View or execute the 12-task isolated-subprocess Python `Pass@1` Coding Benchmark |
+| `POST /api/code/assist` & `POST /api/code/analyze` | Archive-grounded Coding Assistant (generate/fix/review/explain + execution-verified LoRA) and AST + anomaly analyzer |
+| `GET /api/experiment/bpe/state` & `POST /api/experiment/bpe/run` / `auto` | Inspect, step, or auto-train `ExperimentalBPENet` (`4,096` FIM BPE) vs. `InternetNetV2` on BPB |
 | `GET /api/archive/stats` / `search` / `digest` | Query SQLite WAL + FTS5 archive, BM25 + TF-IDF hits with attribution, and keyword radar |
 | `POST /api/archive/remove`, `GET /api/archive/blocked`, `POST /api/archive/unblock` | Purge source URLs/domains from SQLite & active corpus and manage `blocked_sources` |
 | `POST /api/score` & `POST /api/compress` | Cross-entropy anomaly scoring & lossless 32-bit arithmetic neural codec |

@@ -133,13 +133,18 @@ class LiveLoRAEngine:
     def _loop(self) -> None:
         while not self._stop_evt.is_set():
             if not self.auto_train or self.status != "ready":
-                time.sleep(0.6)
+                time.sleep(0.8)
                 continue
             try:
                 self.train_one_step()
             except Exception as exc:
                 self.error = str(exc)[:180]
-            time.sleep(2.5)
+            time.sleep(6.0)
+
+    def has_local_cache(self) -> bool:
+        slug = "models--" + self.model_id.replace("/", "--")
+        hub_dir = Path.home() / ".cache" / "huggingface" / "hub" / slug
+        return hub_dir.exists() and (self.ckpt_path.exists() or any(hub_dir.glob("snapshots/*")))
 
     def load_sync(self) -> dict:
         with self._lock:
@@ -237,12 +242,32 @@ class LiveLoRAEngine:
         except Exception:
             return False
 
-    def train_one_step(self, source: str | None = None) -> dict:
-        docs = self.archive.sample_training_texts(limit=8, source=source)
-        if not docs:
-            return {"ok": False, "error": "Archive empty — crawl a page or index local files first."}
-        doc = docs[0]
-        text = f"Title: {doc['title']}\nSource: {doc['source']}\n\n{doc['text'][:2800]}"
+    def train_one_step(self, source: str | None = None, custom_text: str | None = None) -> dict:
+        import random
+        if custom_text:
+            doc = {"title": "Verified Code Solution", "source": source or "code-verified", "text": custom_text}
+            text = custom_text[:2800]
+        else:
+            target_src = source
+            if target_src is None and random.random() < 0.5:
+                target_src = random.choice(("github", "stackexchange", "local"))
+            docs = self.archive.sample_training_texts(limit=8, source=target_src)
+            if not docs and target_src is not None:
+                docs = self.archive.sample_training_texts(limit=8, source=None)
+            if not docs:
+                return {"ok": False, "error": "Archive empty — crawl a page or index local files first."}
+            doc = docs[0]
+            raw_body = doc["text"][:2800]
+            # 25% Fill-in-the-Middle (FIM) code/doc reconstruction objective
+            if len(raw_body) >= 320 and random.random() < 0.25:
+                p1 = len(raw_body) // 3
+                p2 = (2 * len(raw_body)) // 3
+                text = (
+                    f"Complete the missing middle section for {doc['title']} ({doc['source']}):\n"
+                    f"### PREFIX\n{raw_body[:p1]}\n### SUFFIX\n{raw_body[p2:]}\n### MIDDLE\n{raw_body[p1:p2]}"
+                )
+            else:
+                text = f"Title: {doc['title']}\nSource: {doc['source']}\n\n{raw_body}"
 
         with self._lock:
             if self.model is None or self.tokenizer is None or self.optimizer is None:
@@ -417,6 +442,151 @@ class LiveLoRAEngine:
             "evidence_level": "strong" if best_sim >= 0.18 else "moderate",
             "best_similarity": round(best_sim, 3),
             "answer": answer or "(Empty generation — try rephrasing or loading more context.)",
+            "citations": hits,
+            "model_used": f"SmolLM2-135M + LoRA (step {self.step})",
+            "ms": ms,
+        }
+
+    def generate_code_solution(self, prompt_sig: str, max_new_tokens: int = 96) -> str:
+        """Generate a clean Python implementation for a function signature prompt."""
+        with self._lock:
+            if self.model is None or self.tokenizer is None:
+                return ""
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are an expert Python engineer. Complete ONLY the given Python function cleanly, "
+                        "concisely, and bug-free without extra commentary."
+                    ),
+                },
+                {"role": "user", "content": f"Complete this Python function:\n```python\n{prompt_sig}\n```"},
+            ]
+            prompt_text = self.tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True
+            )
+            inputs = self.tokenizer(prompt_text, return_tensors="pt", truncation=True, max_length=1024)
+            in_len = inputs["input_ids"].shape[1]
+            self.model.eval()
+            with torch.no_grad():
+                out_ids = self.model.generate(
+                    **inputs,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                    repetition_penalty=1.08,
+                    pad_token_id=self.tokenizer.eos_token_id,
+                )
+            return self.tokenizer.decode(out_ids[0, in_len:], skip_special_tokens=True).strip()
+
+    def code_assist(
+        self,
+        task: str,
+        prompt: str,
+        code_context: str = "",
+        tests_code: str = "",
+        verify: bool = True,
+        learn_if_verified: bool = False,
+        max_new_tokens: int = 220,
+    ) -> dict:
+        """Archive-grounded coding assistant with real Python AST & unit-test verification."""
+        from code_eval import extract_python_block, inspect_python_ast, verify_python_code
+
+        q = (prompt or "").strip()
+        if not q and not code_context.strip():
+            return {"ok": False, "error": "Enter a coding task or paste code."}
+
+        task_mode = (task or "generate").lower().strip()
+        search_q = f"{q} python code".strip()
+        hits = self.archive.search(search_q[:160], limit=3, strict=True)
+        refs = "\n\n".join(
+            f"[{i+1}] {h['title'][:90]} ({h['source']})\n{h['snippet'][:360]}"
+            for i, h in enumerate(hits)
+        )
+
+        # Analyze input code AST upfront so assistant has exact diagnostics
+        ctx_ast = inspect_python_ast(code_context) if code_context.strip() else None
+
+        with self._lock:
+            model_ready = self.model is not None and self.tokenizer is not None
+
+        if not model_ready:
+            return {
+                "ok": True,
+                "model_used": "archive + ast-verifier (SmolLM2 unloaded)",
+                "answer": (
+                    "Load SmolLM2-135M for AI code synthesis. Meanwhile, archive search and real AST checks ran below."
+                ),
+                "code": code_context.strip(),
+                "input_ast": ctx_ast,
+                "verification": verify_python_code(code_context, tests_code) if (verify and code_context.strip()) else None,
+                "citations": hits,
+            }
+
+        role_prompts = {
+            "generate": "Write clean, well-typed, bug-free Python code solving the request.",
+            "fix": "Identify the exact bug in the user's code and return the fixed Python implementation.",
+            "review": "Review the code for correctness, edge cases, complexity, and improvements.",
+            "explain": "Explain clearly step by step how this code works.",
+            "complete": "Complete the unfinished code seamlessly without repeating the prefix.",
+        }
+        sys_msg = (
+            f"You are a senior software engineer. {role_prompts.get(task_mode, role_prompts['generate'])} "
+            "Include runnable Python inside ```python ... ``` fences when writing or fixing code."
+        )
+        user_parts = []
+        if refs:
+            user_parts.append(f"Archive Code References:\n{refs}")
+        if code_context.strip():
+            user_parts.append(f"Code Context:\n```python\n{code_context[:2500]}\n```")
+        if ctx_ast and not ctx_ast["syntax_ok"]:
+            user_parts.append(f"Detected Syntax Error: {ctx_ast['error']}")
+        if tests_code.strip():
+            user_parts.append(f"Unit Tests to Satisfy:\n```python\n{tests_code[:1000]}\n```")
+        if q:
+            user_parts.append(f"Request: {q}")
+
+        with self._lock:
+            assert self.model is not None and self.tokenizer is not None
+            t0 = time.perf_counter()
+            messages = [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": "\n\n".join(user_parts)},
+            ]
+            pt = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            inputs = self.tokenizer(pt, return_tensors="pt", truncation=True, max_length=2048)
+            in_len = inputs["input_ids"].shape[1]
+            self.model.eval()
+            with torch.no_grad():
+                out_ids = self.model.generate(
+                    **inputs,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=True,
+                    temperature=0.25,
+                    top_p=0.90,
+                    repetition_penalty=1.1,
+                    pad_token_id=self.tokenizer.eos_token_id,
+                )
+            raw_ans = self.tokenizer.decode(out_ids[0, in_len:], skip_special_tokens=True).strip()
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        extracted_code = extract_python_block(raw_ans) if ("```" in raw_ans or "def " in raw_ans) else ""
+        verification = None
+        learned_step = False
+        if verify and extracted_code:
+            verification = verify_python_code(extracted_code, tests_code)
+            if learn_if_verified and verification.get("syntax_ok") and verification.get("tests_passed"):
+                train_sample = f"Task: {q}\n```python\n{extracted_code}\n```"
+                res_tr = self.train_one_step(source="code-verified", custom_text=train_sample)
+                learned_step = bool(res_tr.get("ok"))
+
+        return {
+            "ok": True,
+            "task": task_mode,
+            "answer": raw_ans,
+            "code": extracted_code,
+            "input_ast": ctx_ast,
+            "verification": verification,
+            "learned_verified": learned_step,
             "citations": hits,
             "model_used": f"SmolLM2-135M + LoRA (step {self.step})",
             "ms": ms,

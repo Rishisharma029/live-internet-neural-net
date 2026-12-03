@@ -32,6 +32,7 @@ from brain_v2 import ITOS, STOI, VOCAB_SIZE, clean_text, display_char, encode
 # 1. Perplexity & Anomaly Scorer
 # ---------------------------------------------------------------------------
 
+
 def score_text(trainer, raw_text: str) -> dict:
     cleaned = clean_text(raw_text)
     if len(cleaned) < 8:
@@ -391,6 +392,8 @@ _SECRET_NAMES = {".env", "id_rsa", "id_ed25519", "credentials.json", "secrets.js
 
 
 def ingest_local_directory(corpus, crawler, dir_path: str, max_files: int = 35) -> dict:
+    from code_eval import inspect_python_ast
+
     raw = dir_path.strip().strip('"').strip("'")
     if not raw:
         return {"ok": False, "error": "Provide a local folder path to index."}
@@ -430,7 +433,13 @@ def ingest_local_directory(corpus, crawler, dir_path: str, max_files: int = 35) 
 
             url = f"local://{fpath.as_posix()}"
             rel_title = str(fpath.relative_to(target)) if fpath != target else fname
-            header = f"File: {rel_title}\nPath: {fpath.as_posix()}\n\n{content}"
+            sym_line = ""
+            if fpath.suffix.lower() == ".py":
+                info = inspect_python_ast(content)
+                syms = info.get("classes", [])[:8] + info.get("functions", [])[:14]
+                if syms:
+                    sym_line = f"Symbols: {', '.join(syms)}\n"
+            header = f"File: {rel_title}\nPath: {fpath.as_posix()}\n{sym_line}\n{content}"
             doc = corpus.add_document(url=url, title=f"Local: {rel_title}", source="local", raw_text=header)
             if doc:
                 if hasattr(crawler, "source_counts"):
@@ -451,6 +460,15 @@ def ingest_local_directory(corpus, crawler, dir_path: str, max_files: int = 35) 
         "skipped": skipped,
         "files": ingested[:15],
     }
+
+
+def analyze_code(trainer, raw_code: str, tests_code: str = "") -> dict:
+    """Run combined Python AST inspection, isolated test execution, and WebNet anomaly scoring."""
+    from code_eval import verify_python_code
+
+    ver = verify_python_code(raw_code, tests_code=tests_code)
+    sc = score_text(trainer, raw_code) if len((raw_code or "").strip()) >= 8 else {"ok": False}
+    return {"ok": True, "verification": ver, "perplexity_score": sc}
 
 
 # ---------------------------------------------------------------------------
