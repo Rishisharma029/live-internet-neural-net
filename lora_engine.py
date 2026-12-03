@@ -447,7 +447,7 @@ class LiveLoRAEngine:
             "ms": ms,
         }
 
-    def generate_code_solution(self, prompt_sig: str, max_new_tokens: int = 96) -> str:
+    def generate_code_solution(self, prompt_sig: str, max_new_tokens: int = 140) -> str:
         """Generate a clean Python implementation for a function signature prompt."""
         with self._lock:
             if self.model is None or self.tokenizer is None:
@@ -456,14 +456,17 @@ class LiveLoRAEngine:
                 {
                     "role": "system",
                     "content": (
-                        "You are an expert Python engineer. Complete ONLY the given Python function cleanly, "
-                        "concisely, and bug-free without extra commentary."
+                        "You are an expert Python engineer. Output only runnable Python code inside a single "
+                        "```python code block implementing the requested function without extra prose or tests."
                     ),
                 },
                 {"role": "user", "content": f"Complete this Python function:\n```python\n{prompt_sig}\n```"},
             ]
-            prompt_text = self.tokenizer.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True
+            prompt_text = (
+                self.tokenizer.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=True
+                )
+                + "```python\n"
             )
             inputs = self.tokenizer(prompt_text, return_tensors="pt", truncation=True, max_length=1024)
             in_len = inputs["input_ids"].shape[1]
@@ -474,9 +477,13 @@ class LiveLoRAEngine:
                     max_new_tokens=max_new_tokens,
                     do_sample=False,
                     repetition_penalty=1.08,
+                    stop_strings=["```"],
+                    tokenizer=self.tokenizer,
                     pad_token_id=self.tokenizer.eos_token_id,
                 )
-            return self.tokenizer.decode(out_ids[0, in_len:], skip_special_tokens=True).strip()
+            body = self.tokenizer.decode(out_ids[0, in_len:], skip_special_tokens=True)
+            body = body.split("```")[0].strip()
+            return f"```python\n{body}\n```" if body else ""
 
     def code_assist(
         self,
@@ -486,7 +493,7 @@ class LiveLoRAEngine:
         tests_code: str = "",
         verify: bool = True,
         learn_if_verified: bool = False,
-        max_new_tokens: int = 220,
+        max_new_tokens: int = 150,
     ) -> dict:
         """Archive-grounded coding assistant with real Python AST & unit-test verification."""
         from code_eval import extract_python_block, inspect_python_ast, verify_python_code

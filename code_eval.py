@@ -232,6 +232,10 @@ def extract_python_block(raw_output: str, prompt_prefix: str = "", fn_name: str 
     fence = re.search(r"```(?:python|py)?\s*\n([\s\S]*?)```", txt, re.IGNORECASE)
     if fence:
         txt = fence.group(1).strip()
+    else:
+        open_fence = re.search(r"```(?:python|py)?\s*\n([\s\S]+)$", txt, re.IGNORECASE)
+        if open_fence:
+            txt = open_fence.group(1).strip()
 
     if prompt_prefix:
         # If generation only produced the function body (no `def fn_name`), prepend prompt signature
