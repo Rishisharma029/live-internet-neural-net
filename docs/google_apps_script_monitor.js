@@ -239,13 +239,19 @@ PixelCanvas.prototype.drawText = function (x, y, txt, colIdx, scale) {
   }
 };
 
-// Encode 8-bit indexed PNG with stored zlib blocks (returns signed Java byte array for Apps Script Blob)
-PixelCanvas.prototype.toPngSignedBytes = function () {
-  var raw = new Uint8Array((this.w + 1) * this.h);
+// Encode 4-bit indexed PNG (16 colors, 2 pixels/byte -> half size!) as base64 for fast native Java Blob decoding
+PixelCanvas.prototype.toPngBase64 = function () {
+  var rowBytes = Math.ceil(this.w / 2);
+  var raw = new Uint8Array((rowBytes + 1) * this.h);
   for (var y = 0; y < this.h; y++) {
-    var dst = y * (this.w + 1);
+    var dst = y * (rowBytes + 1);
     raw[dst] = 0; // filter 0
-    raw.set(this.buf.subarray(y * this.w, (y + 1) * this.w), dst + 1);
+    var srcBase = y * this.w;
+    for (var x = 0; x < this.w; x += 2) {
+      var p1 = this.buf[srcBase + x] & 0x0f;
+      var p2 = (x + 1 < this.w) ? (this.buf[srcBase + x + 1] & 0x0f) : 0;
+      raw[dst + 1 + (x >> 1)] = (p1 << 4) | p2;
+    }
   }
   var zlibArr = [0x78, 0x01];
   var maxBlk = 65535;
@@ -263,7 +269,7 @@ PixelCanvas.prototype.toPngSignedBytes = function () {
   var ihdr = [];
   _pushU32(ihdr, this.w);
   _pushU32(ihdr, this.h);
-  ihdr.push(8, 3, 0, 0, 0); // 8-bit indexed color
+  ihdr.push(4, 3, 0, 0, 0); // 4-bit indexed color
 
   var plte = [];
   for (var p = 0; p < PNG_PALETTE.length; p++) {
@@ -276,10 +282,21 @@ PixelCanvas.prototype.toPngSignedBytes = function () {
     .concat(_makeChunk("IDAT", zlibArr))
     .concat(_makeChunk("IEND", []));
 
-  for (var k = 0; k < png.length; k++) {
-    if (png[k] > 127) png[k] = png[k] - 256;
+  var b64Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  var out = [];
+  for (var k = 0; k < png.length; k += 3) {
+    var b0 = png[k];
+    var b1 = k + 1 < png.length ? png[k + 1] : 0;
+    var b2 = k + 2 < png.length ? png[k + 2] : 0;
+    var trip = (b0 << 16) | (b1 << 8) | b2;
+    out.push(
+      b64Chars.charAt((trip >>> 18) & 63),
+      b64Chars.charAt((trip >>> 12) & 63),
+      k + 1 < png.length ? b64Chars.charAt((trip >>> 6) & 63) : "=",
+      k + 2 < png.length ? b64Chars.charAt(trip & 63) : "="
+    );
   }
-  return png;
+  return out.join("");
 };
 
 function renderLossChartPngBytes(snap) {
@@ -375,7 +392,7 @@ function renderLossChartPngBytes(snap) {
   c.fillRect(lx, ly + 26, 14, 2, 4);
   c.drawText(lx + 20, ly + 24, "RAW BATCH LOSS", 5, 1);
 
-  return c.toPngSignedBytes();
+  return c.toPngBase64();
 }
 
 function renderDomainBarsPngBytes(snap) {
@@ -428,7 +445,7 @@ function renderDomainBarsPngBytes(snap) {
     rowY += 39;
   }
 
-  return c.toPngSignedBytes();
+  return c.toPngBase64();
 }
 
 function renderPipelineDiagramPngBytes(snap, pcts, isOffline, ageMin) {
@@ -493,7 +510,7 @@ function renderPipelineDiagramPngBytes(snap, pcts, isOffline, ageMin) {
   drawNode(518, yBot, bw, bh, 14, isOffline ? "ACTIVE CLOUD SENDER" : "CLOUD FAILOVER READY",
     "APPS SCRIPT + GH ACTIONS", "FULL CHARTS + LAST STEP");
 
-  return c.toPngSignedBytes();
+  return c.toPngBase64();
 }
 
 function installCloudTrigger() {
@@ -577,8 +594,10 @@ function _fmtNum(val, dec) {
   if (val === undefined || val === null || val === "") return "N/A";
   var n = Number(val);
   if (isNaN(n)) return _esc(val);
-  if (!dec) return Math.round(n).toLocaleString("en-US");
-  return n.toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec });
+  var d = dec ? Number(dec) : 0;
+  var parts = (d > 0 ? n.toFixed(d) : String(Math.round(n))).split(".");
+  parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return parts.join(".");
 }
 
 function _fmtInt(val) {
@@ -903,30 +922,43 @@ function buildFullCloudReportData(stateDoc, nowSec) {
     "<p style='margin:18px 0 0 0;font-size:12px;color:#64748b;'>Sent automatically by Google Apps Script cloud monitor (runs 24/7 even when your laptop is shut down).</p>" +
     "</div></div></body></html>";
 
-  var pngs = snap.state ? {
-    loss_chart: renderLossChartPngBytes(snap),
-    domain_chart: renderDomainBarsPngBytes(snap),
-    pipeline_diagram: renderPipelineDiagramPngBytes(snap, pcts, isOffline, hbAgeMin)
-  } : {};
+  var pngBase64 = {};
+  if (snap.state) {
+    try {
+      pngBase64 = {
+        loss_chart: renderLossChartPngBytes(snap),
+        domain_chart: renderDomainBarsPngBytes(snap),
+        pipeline_diagram: renderPipelineDiagramPngBytes(snap, pcts, isOffline, hbAgeMin)
+      };
+    } catch (chartErr) {
+      Logger.log("PNG chart render warning: " + chartErr);
+      pngBase64 = {};
+    }
+  }
 
-  return { subject: subject, plainBody: plainBody, htmlBody: htmlBody, pngBytes: pngs };
+  return { subject: subject, plainBody: plainBody, htmlBody: htmlBody, pngBase64: pngBase64 };
 }
 
 function checkWebNetAndEmail(forceSend) {
   var isForced = forceSend === true;
   var props = PropertiesService.getScriptProperties();
-  var gistId = props.getProperty("HEARTBEAT_GIST_ID");
-  var ghToken = props.getProperty("HEARTBEAT_GH_TOKEN");
-  var dispatchToken = props.getProperty("GITHUB_DISPATCH_TOKEN") || "";
-  var toEmail = props.getProperty("REPORT_TO_EMAIL") || Session.getActiveUser().getEmail();
+  var gistId = (props.getProperty("HEARTBEAT_GIST_ID") || "").trim();
+  var ghToken = (props.getProperty("HEARTBEAT_GH_TOKEN") || "").trim();
+  var dispatchToken = (props.getProperty("GITHUB_DISPATCH_TOKEN") || "").trim();
+  var toEmail = (props.getProperty("REPORT_TO_EMAIL") || Session.getActiveUser().getEmail() || "").trim();
   if (!gistId || !ghToken) {
     throw new Error("Missing HEARTBEAT_GIST_ID or HEARTBEAT_GH_TOKEN in Script Properties.");
+  }
+  if (!toEmail) {
+    throw new Error("Missing REPORT_TO_EMAIL in Script Properties.");
   }
 
   var stateDoc = _fetchGistState(gistId, ghToken);
   var nowSec = Date.now() / 1000.0;
   var lastEmailSec = Number(stateDoc.last_email_utc || 0);
-  if (!isForced && lastEmailSec > 0 && (nowSec - lastEmailSec) / 60.0 < DEDUP_MINUTES) {
+  var emailAgeMin = lastEmailSec > 0 ? (nowSec - lastEmailSec) / 60.0 : 9999.0;
+  if (!isForced && lastEmailSec > 0 && emailAgeMin < DEDUP_MINUTES) {
+    Logger.log("Skipped duplicate: email already sent " + emailAgeMin.toFixed(1) + "m ago by " + (stateDoc.last_email_source || "unknown"));
     return;
   }
 
@@ -935,6 +967,7 @@ function checkWebNetAndEmail(forceSend) {
     Utilities.sleep(30000);
     var refreshed = _fetchGistState(gistId, ghToken);
     if (Number(refreshed.last_email_utc || 0) > lastEmailSec) {
+      Logger.log("GitHub Actions delivered email cleanly.");
       return;
     }
     stateDoc = refreshed;
@@ -942,20 +975,45 @@ function checkWebNetAndEmail(forceSend) {
 
   var report = buildFullCloudReportData(stateDoc, nowSec);
   var inlineImages = {};
-  var keys = Object.keys(report.pngBytes || {});
+  var keys = Object.keys(report.pngBase64 || {});
   for (var k = 0; k < keys.length; k++) {
     var cid = keys[k];
-    inlineImages[cid] = Utilities.newBlob(report.pngBytes[cid], "image/png", cid + ".png");
+    try {
+      var rawBytes = Utilities.base64Decode(report.pngBase64[cid]);
+      inlineImages[cid] = Utilities.newBlob(rawBytes, "image/png", cid + ".png");
+    } catch (blobErr) {
+      Logger.log("Blob decode failed for " + cid + ": " + blobErr);
+    }
   }
 
-  MailApp.sendEmail({
-    to: toEmail,
-    subject: report.subject,
-    body: report.plainBody,
-    htmlBody: report.htmlBody,
-    inlineImages: inlineImages
-  });
+  try {
+    if (Object.keys(inlineImages).length > 0) {
+      MailApp.sendEmail({
+        to: toEmail,
+        subject: report.subject,
+        body: report.plainBody,
+        htmlBody: report.htmlBody,
+        inlineImages: inlineImages
+      });
+    } else {
+      MailApp.sendEmail({
+        to: toEmail,
+        subject: report.subject,
+        body: report.plainBody,
+        htmlBody: report.htmlBody
+      });
+    }
+  } catch (sendErr) {
+    Logger.log("Inline image email failed (" + sendErr + "); retrying HTML without inline PNGs.");
+    MailApp.sendEmail({
+      to: toEmail,
+      subject: report.subject,
+      body: report.plainBody,
+      htmlBody: report.htmlBody
+    });
+  }
 
+  Logger.log("Sent email '" + report.subject + "' to " + toEmail + " (inline PNGs=" + Object.keys(inlineImages).length + ")");
   stateDoc.last_email_utc = nowSec;
   stateDoc.last_email_source = "google-apps-script";
   _patchGistState(gistId, ghToken, stateDoc);
