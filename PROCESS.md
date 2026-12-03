@@ -8,13 +8,13 @@ This document captures the full step-by-step chronological build process of **We
 
 ```mermaid
 flowchart TD
-    P1["Stage 1: v1 Baseline Prototype\n(brain.py, server.py — basic char Transformer + open crawl)"]
-    P2["Stage 2: Curated v2 Architecture\n(curated.py — 8 trusted sources, RoPE, SwiGLU, RMSNorm, EMA)"]
-    P3["Stage 3: 100% Real Telemetry Audit\n(Removed Math.random pulses, exact OV & SwiGLU Jacobians, KV cache)"]
-    P4["Stage 4: Scale Up & 24/7 Daemon\n(3L -> 10L / 21 hidden layers, full-window hero UI, Windows supervisor)"]
-    P5["Stage 5: Dual-Stack Fix + Research Observatory\n(::1 + 127.0.0.1 bind, Logit Lens, SVD PCA, Z-loss, decoupled AdamW)"]
-    P6["Stage 6: 4 Real Applied Utilities\n(SQLite FTS5 Archive, Anomaly Scorer + 32-bit Codec, SmolLM2 LoRA+RAG, Ghost Editor)"]
-    P7["Stage 7: Context Expansion & Verification\n(ctx96 -> ctx768 lossless migration @ step 22.9k, proof-of-learning probe)"]
+    P1["Stage 1: v1 Baseline Prototype<br/>brain.py, server.py — char Transformer + open crawl"]
+    P2["Stage 2: Curated v2 Architecture<br/>curated.py — 8 trusted feeds, RoPE, SwiGLU, RMSNorm, EMA"]
+    P3["Stage 3: 100% Real Telemetry Audit<br/>Zero fake pulses, OV & SwiGLU Jacobians, KV cache"]
+    P4["Stage 4: Scale Up & 24/7 Daemon<br/>3L to 10L / 21 hidden layers, full-window UI, Windows supervisor"]
+    P5["Stage 5: Dual-Stack Fix & Research Observatory<br/>IPv4+IPv6 bind, Logit Lens, SVD PCA, Z-loss, decoupled AdamW"]
+    P6["Stage 6: 4 Real Applied Utilities<br/>SQLite FTS5 Archive, Anomaly + 32-bit Codec, LoRA+RAG, Ghost Editor"]
+    P7["Stage 7: Context Expansion & Verification<br/>ctx96 to ctx768 lossless migration @ step 22.9k"]
 
     P1 --> P2 --> P3 --> P4 --> P5 --> P6 --> P7
 ```

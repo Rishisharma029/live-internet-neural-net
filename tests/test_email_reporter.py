@@ -251,3 +251,62 @@ def test_send_smtp_email_uses_ssl_and_sends(monkeypatch):
     assert ("init", "smtp.gmail.com", 465) in sent_calls
     assert ("login", "sender@gmail.com", "secretpassword12") in sent_calls
     assert ("sendmail", "sender@gmail.com", ["dest@gmail.com"], True) in sent_calls
+
+
+def test_gist_request_retries_on_transient_error(monkeypatch):
+    import urllib.error
+
+    attempts = {"n": 0}
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"files": {"webnet_telemetry.json": {"content": "{\\"step\\": 42}"}}}'
+
+    def fake_urlopen(req, timeout=12.0):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise urllib.error.URLError("temporary network blip")
+        return FakeResp()
+
+    monkeypatch.setattr(er.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(er.time, "sleep", lambda _sec: None)
+    data = er.read_gist_state("gist123", "tok123")
+    assert attempts["n"] == 3
+    assert data == {"step": 42}
+
+
+def test_run_shutdown_marks_offline_and_syncs_gist(tmp_path, monkeypatch):
+    monkeypatch.setattr(er, "STATE_PATH", tmp_path / "reporter_state.json")
+    monkeypatch.setattr(er, "LOG_DIR", tmp_path)
+    monkeypatch.setenv("HEARTBEAT_GIST_ID", "gist123")
+    monkeypatch.setenv("HEARTBEAT_GH_TOKEN", "tok123")
+    monkeypatch.setenv("GMAIL_APP_PASSWORD", "abcd1234abcd1234")
+    monkeypatch.setattr(
+        er,
+        "collect_telemetry",
+        lambda base_url, timeout=5.0: {
+            "online": True,
+            "captured_at": "2026-12-03 16:30:00 IST",
+            "state": {"step": 82500, "tokens_seen": 109000000, "ema_loss": 1.35, "ema_acc": 61.0},
+            "archive": {"total_docs": 7800},
+            "benchmark": {"latest": {"bench_loss": 1.67, "bench_bpb": 2.40, "bench_acc": 50.0}},
+            "robots": {"stats": {}},
+        },
+    )
+    sent = []
+    synced = []
+    monkeypatch.setattr(er, "send_smtp_email", lambda *a, **kw: sent.append(a[1]))
+    monkeypatch.setattr(er, "write_gist_state", lambda gid, tok, doc: synced.append(doc))
+
+    rc = er.run_shutdown(dry_run=False)
+    assert rc == 0
+    assert sent == ["WebNet v2 Shutdown Alert - Laptop Stopped (Last Step 82500)"]
+    assert len(synced) == 1
+    assert synced[0]["snapshot"]["online"] is False
+    assert synced[0]["last_email_source"] == "laptop-shutdown"

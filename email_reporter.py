@@ -314,7 +314,8 @@ def _gist_request(
     gist_id: str,
     gh_token: str,
     payload: dict | None = None,
-    timeout: float = 10.0,
+    timeout: float = 12.0,
+    max_attempts: int = 3,
 ) -> dict:
     url = f"https://api.github.com/gists/{gist_id}"
     headers = {
@@ -327,9 +328,22 @@ def _gist_request(
     if payload is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    last_exc: Exception | None = None
+    for attempt in range(max_attempts):
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code < 500 and exc.code != 429:
+                raise
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            last_exc = exc
+        if attempt + 1 < max_attempts:
+            time.sleep(1.5 * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
 
 
 def read_gist_state(gist_id: str, gh_token: str) -> dict:
@@ -1295,6 +1309,69 @@ def run_tick(dry_run: bool = False) -> int:
     return 0
 
 
+def run_shutdown(dry_run: bool = False) -> int:
+    """Sync final snapshot to Gist marked offline and send an immediate shutdown notice email."""
+    log = setup_logger()
+    cfg = load_env_config()
+    smtp_settings = resolve_smtp_settings(cfg)
+    gist_id = str(smtp_settings["gist_id"])
+    gh_token = str(smtp_settings["gh_token"])
+    now_ts = time.time()
+
+    snapshot = collect_telemetry(base_url=str(smtp_settings["base_url"]), timeout=5.0)
+    prior = _load_local_state()
+    if not snapshot.get("state") and isinstance(prior.get("snapshot"), dict):
+        snapshot = dict(prior["snapshot"])
+    snapshot["online"] = False
+
+    last_hb_ts = now_ts if snapshot.get("state") else float(prior.get("last_heartbeat_utc") or now_ts)
+    hb_iso = (
+        snapshot.get("captured_at")
+        or datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    )
+    state_doc = {
+        "last_heartbeat_utc": last_hb_ts,
+        "last_heartbeat_iso": hb_iso,
+        "last_email_utc": float(prior.get("last_email_utc") or 0.0),
+        "last_email_source": str(prior.get("last_email_source") or "laptop"),
+        "shutdown_at_utc": now_ts,
+        "snapshot": snapshot,
+    }
+    subject, text_body, html_body = build_cloud_report(state_doc, now_ts=now_ts)
+    subject = subject.replace("Offline Alert - Laptop Closed", "Shutdown Alert - Laptop Stopped")
+
+    if dry_run:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        (LOG_DIR / "latest_progress_report.html").write_text(html_body, encoding="utf-8")
+        print(f"Shutdown dry run OK: '{subject}'")
+        return 0
+
+    try:
+        send_smtp_email(
+            smtp_settings,
+            subject,
+            text_body,
+            html_body,
+            inline_images=render_inline_images(snapshot, is_offline=True, age_min=0.0),
+        )
+        state_doc["last_email_utc"] = now_ts
+        state_doc["last_email_source"] = "laptop-shutdown"
+        log.info("Sent shutdown alert '%s' to %s", subject, smtp_settings["recipient"])
+        print(f"Sent shutdown alert '{subject}' to {smtp_settings['recipient']}")
+    except Exception as exc:
+        log.warning("Shutdown email failed (still syncing Gist offline marker): %s", exc)
+
+    _save_local_state(state_doc)
+    if gist_id and gh_token:
+        try:
+            write_gist_state(gist_id, gh_token, state_doc)
+            log.info("Shutdown synced offline Gist state cleanly.")
+        except Exception as exc:
+            log.warning("Shutdown failed to update Gist: %s", exc)
+            return 1
+    return 0
+
+
 def run_cloud_check(dry_run: bool = False, force: bool = False) -> int:
     """Run in GitHub Actions: send report from cloud if laptop stopped emailing."""
     log = setup_logger()
@@ -1342,8 +1419,14 @@ def run_cloud_check(dry_run: bool = False, force: bool = False) -> int:
     updated["last_email_utc"] = now_ts
     updated["last_email_source"] = "github-cloud"
     write_gist_state(gist_id, gh_token, updated)
-    log.info("Cloud check sent '%s' to %s", subject, smtp_settings["recipient"])
-    print(f"Cloud check sent '{subject}' to {smtp_settings['recipient']}")
+    log.info(
+        "Cloud check sent '%s' to %s (offline=%s, hb_age=%.1fm)",
+        subject, smtp_settings["recipient"], is_offline, age_min,
+    )
+    print(
+        f"Cloud check sent '{subject}' to {smtp_settings['recipient']} "
+        f"(offline={is_offline}, hb_age={age_min:.1f}m)"
+    )
     return 0
 
 
@@ -1351,6 +1434,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Standalone WebNet v2 email progress reporter")
     parser.add_argument("--once", action="store_true", help="Send one report immediately and exit")
     parser.add_argument("--tick", action="store_true", help="Push heartbeat & send email every 28+ min")
+    parser.add_argument("--shutdown", action="store_true", help="Sync offline state and send final shutdown notice")
     parser.add_argument("--cloud-check", action="store_true", help="Run cloud offline monitor check via Gist")
     parser.add_argument("--force", action="store_true", help="Force cloud email send even if recent")
     parser.add_argument("--dry-run", action="store_true", help="Write HTML preview without sending email")
@@ -1360,6 +1444,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cloud_check:
         return run_cloud_check(dry_run=args.dry_run, force=args.force)
+    if args.shutdown:
+        return run_shutdown(dry_run=args.dry_run)
     if args.tick:
         return run_tick(dry_run=args.dry_run)
     if args.daemon:

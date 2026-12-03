@@ -28,8 +28,7 @@ if %ERRORLEVEL% NEQ 0 (
     echo [WebNet Email Reporter] Failed to register Windows Task Scheduler job.
     exit /b 1
 )
-powershell -NoProfile -Command "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5); Set-ScheduledTask -TaskName 'WebNetEmailReporter' -Settings $s | Out-Null" >nul 2>&1
-
-echo [WebNet Email Reporter] Scheduled Windows task "WebNetEmailReporter" every 5 minutes (--tick heartbeat + 30-min email).
+powershell -NoProfile -Command "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -WakeToRun:$false -ExecutionTimeLimit (New-TimeSpan -Minutes 5); $task = Get-ScheduledTask -TaskName 'WebNetEmailReporter'; $t0 = $task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskTimeTrigger' } | Select-Object -First 1; $t2 = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; if ($t0) { Set-ScheduledTask -TaskName 'WebNetEmailReporter' -Trigger @($t0, $t2) -Settings $s | Out-Null }" >nul 2>&1
+echo [WebNet Email Reporter] Scheduled Windows task "WebNetEmailReporter" every 5 minutes + on logon (--tick heartbeat + 30-min email).
 python.exe "%~dp0email_reporter.py" --tick
 exit /b %ERRORLEVEL%

@@ -5,7 +5,7 @@
 [![Python 3.14+](https://img.shields.io/badge/Python-3.14+-3776ab?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![PyTorch CPU](https://img.shields.io/badge/PyTorch-2.13%2Bcpu-ee4c2c?style=flat-square&logo=pytorch&logoColor=white)](https://pytorch.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-WebSocket%20%2B%20REST-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
-[![Pytest](https://img.shields.io/badge/Tests-19%20Passing-4cc38a?style=flat-square)](#testing--verification)
+[![Pytest](https://img.shields.io/badge/Tests-22%20Passing-4cc38a?style=flat-square)](#testing--verification)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](./LICENSE)
 
 **WebNet v2** continuously ingests quality-scored, deduplicated documents from **8 curated knowledge APIs** and an **RFC 9309 `robots.txt`-compliant open-web crawler** seeded across **200 public URLs** (plus live Hacker News discovery and optional local text/code directories). It trains a **10-block / 21-hidden-layer causal Transformer (`96d · 4h · 10L · ctx768`, 1,117,344 parameters)** in real time on CPU, broadcasts live mechanistic interpretability telemetry (`23`-column network graph, `40` attention heads, Logit Lens depth predictions, and `2D SVD` embeddings) over WebSockets (`http://localhost:8000`), evaluates continuously against a **locked 16-passage unseen benchmark**, and runs autonomously 24/7 with Windows Task Scheduler + GitHub Actions cloud offline reporting.
@@ -56,52 +56,49 @@ Measured from real CPU PyTorch checkpoints saved in [`docs/training_snapshot.jso
 ## End-to-End System Architecture
 
 ```mermaid
-flowchart LR
-    subgraph Sources["Live Knowledge Sources (curated+robots)"]
-        direction TB
-        C1["8 Curated APIs: arXiv, OpenAlex, Europe PMC, Wikipedia, StackExchange, GitHub, Gutenberg, News"]
-        C2["WebNetBot/2.0 Open-Web Crawler (200 Seed URLs, 44 Origins, Robots Sitemaps, HN Live)"]
-        C3["Safe Local Files Indexer (utility_suite.py)"]
+flowchart TB
+    subgraph Sources["1. Live Knowledge Sources"]
+        C1["8 Curated APIs<br/>arXiv, OpenAlex, Europe PMC, Wikipedia,<br/>StackExchange, GitHub, Gutenberg, News"]
+        C2["WebNetBot/2.0 Open Crawler<br/>200 Seed URLs, Sitemaps, HN Live"]
+        C3["Safe Local Files Indexer<br/>utility_suite.py"]
     end
 
-    subgraph Guard["Security & Hygiene Pipeline"]
-        direction TB
-        G1["SSRF DNS/IP & Redirect Check (is_safe_public_url)"]
-        G2["RFC 9309 robots.txt, Rate Limits, 429/403 Backoff & 1.5 MB Cap"]
-        G3["Quality Filter + SHA-256 & 5-Word Jaccard Dedup + Blocklist Check"]
-        G4["Benchmark Exclusion + Strict Train / Val Tail Isolation"]
+    subgraph Guard["2. Security & Hygiene Pipeline"]
+        G1["SSRF DNS/IP & Redirect Guard<br/>is_safe_public_url()"]
+        G2["RFC 9309 robots.txt & Backoff<br/>12s+ delay, 1.5 MB stream cap"]
+        G3["Quality Filter + Deduplication<br/>SHA-256 + 5-word Jaccard + Blocklist"]
+        G4["Domain-Balanced Admission<br/>Benchmark Exclusion & Val Split"]
         G1 --> G2 --> G3 --> G4
     end
 
-    subgraph Memory["Dual Storage"]
-        M1["Rolling Tensor Corpus (WebCorpus, ctx768 packing)"]
-        M2["Permanent SQLite WAL + FTS5 Archive (data/webnet_archive.db)"]
+    subgraph Memory["3. Dual Storage & Archive Replay"]
+        M1["Rolling Tensor Corpus<br/>WebCorpus ctx768, domain-balanced eviction"]
+        M2["SQLite WAL + FTS5 Archive<br/>data/webnet_archive.db"]
     end
 
-    subgraph Engines["PyTorch Models, Evals & AI Bridges"]
-        direction TB
-        E1["InternetNetV2 (96d · 4h · 10L · ctx768, 1.12M params) + EMA Shadow"]
-        E2["FixedBenchmarkSuite (16 unseen docs) & ExperimentalBPENet (2048 BPE)"]
-        E3["LiveLoRAEngine (SmolLM2-135M-Instruct + Pure-PyTorch LoRA & Cited RAG)"]
-        E4["GeminiWebNetAgent & GrokWebNetTrainer (Live Tool Calling)"]
+    subgraph Engines["4. PyTorch Models, Evals & AI Bridges"]
+        E1["InternetNetV2 (96d, 4h, 10L, ctx768)<br/>1,117,344 params + EMA Shadow"]
+        E2["FixedBenchmarkSuite (16 unseen docs)<br/>+ ExperimentalBPENet (2048 BPE)"]
+        E3["LiveLoRAEngine (SmolLM2-135M)<br/>Pure-PyTorch LoRA + Cited RAG"]
+        E4["GeminiWebNetAgent & GrokWebNetTrainer<br/>Live Tool Calling"]
         E1 --> E2
     end
 
-    subgraph Server["FastAPI + WebSocket (127.0.0.1 & ::1 : 8000)"]
-        WS["/ws Real-Time Seq Telemetry"]
-        API["REST API (Control, RAG, Benchmark, BPE, Archive, Gemini/Grok, Codec)"]
+    subgraph Server["5. FastAPI Server (localhost:8000)"]
+        WS["WebSocket /ws<br/>Real-Time Seq Telemetry"]
+        API["REST API<br/>Control, RAG, Bench, BPE, Archive"]
     end
 
-    subgraph Ops["Autonomous Ops & Offline Cloud Monitor"]
-        O1["run_forever.py Watchdog + WebNetLiveTrainer"]
-        O2["email_reporter.py (--tick 10m -> Private Gist + 30m Gmail SMTP)"]
-        O3["GitHub Actions (*/30 * * * * -> --cloud-check Offline Alert)"]
-        O1 --> Server
-        Server --> O2
+    subgraph Ops["6. 24/7 Watchdog & Cloud Email Monitor"]
+        O1["run_forever.py Watchdog<br/>WebNetLiveTrainer"]
+        O2["email_reporter.py<br/>5m Heartbeat Tick + 28m+ SMTP + Shutdown Hook"]
+        O3["Cloud Failover (15m-30m)<br/>GitHub Actions + Google Apps Script"]
         O2 --> O3
     end
 
-    Sources --> Guard
+    C1 --> G1
+    C2 --> G1
+    C3 --> G1
     G4 --> M1
     G4 --> M2
     M1 --> E1
@@ -110,6 +107,8 @@ flowchart LR
     E2 --> API
     E3 --> API
     E4 --> API
+    O1 --> API
+    API --> O2
 ```
 
 ---
@@ -120,24 +119,24 @@ Every training step in `LiveTrainerV2` runs real PyTorch autograd backward passe
 
 ```mermaid
 sequenceDiagram
-    participant C as WebCorpus (CPU)
-    participant T as InternetNetV2 (Train Thread)
-    participant O as Decoupled AdamW + EMA
-    participant E as Async Eval & Benchmark (_eval_model)
-    participant B as Browser Workbench (/ws)
+    participant C as "WebCorpus CPU"
+    participant T as "InternetNetV2 Train Thread"
+    participant O as "Decoupled AdamW + EMA"
+    participant E as "Async Eval & Benchmark"
+    participant B as "Browser Workbench /ws"
 
     C->>T: sample_batch(bs=2, ctx=768) from train-only docs
-    T->>T: Phase 1 Forward (retain_grad on 21 layer taps, RoPE)
-    T-->>B: Emit phase="forward" + OV & SwiGLU edge flow
-    T->>T: Phase 2 Cross-Entropy + Z-Loss (1e-4 * logsumexp^2)
-    T-->>B: Emit phase="loss" + Logit Lens (Emb -> B1..B10 -> Final)
+    T->>T: Phase 1 Forward (21 hidden layer taps, RoPE)
+    T-->>B: Emit phase=forward + OV & SwiGLU edge flow
+    T->>T: Phase 2 Cross-Entropy + Z-Loss
+    T-->>B: Emit phase=loss + Logit Lens (Emb through B1..B10 to Final)
     T->>T: Phase 3 loss.backward() real autograd gradients
-    T-->>B: Emit phase="backward" + per-layer grad norms
-    T->>O: Phase 4 clip_grad_norm_(1.25) -> AdamW -> EMA (decay=0.996)
-    O-->>B: Emit phase="update" + dW/W + AdamW sqrt(v) + 2D SVD PCA (every 20 steps)
-    E->>O: Every 25 steps: snapshot EMA shadow weights non-blockingly
-    E->>C: Evaluate rolling 4-domain val tails + FixedBenchmarkSuite (16 locked docs)
-    E-->>E: Update regression_alert & save webnet_v2_best.pt on new best val_loss
+    T-->>B: Emit phase=backward + per-layer grad norms
+    T->>O: Phase 4 clip_grad_norm_(1.25), AdamW, EMA (0.996)
+    O-->>B: Emit phase=update + dW/W + sqrt(v) + 2D SVD PCA
+    E->>O: Every 25 steps: snapshot EMA shadow weights
+    E->>C: Eval 4-domain val tails + 16 locked benchmark docs
+    E-->>E: Update regression_alert & save webnet_v2_best.pt
 ```
 
 ---
@@ -148,16 +147,16 @@ All open-web acquisition passes through [`robots_crawler.py`](./robots_crawler.p
 
 ```mermaid
 flowchart TD
-    Q["200 Public Seed URLs + 44 Origins + Sitemaps + Live HN + User URLs"] --> S{"is_safe_public_url() & DNS Check"}
-    S -- "Private/Loopback/Metadata IP or Unsafe Ext" --> R1["Block (SSRF Safe Reject)"]
-    S -- "Public IP + Safe Scheme" --> RB["Fetch & Cache /robots.txt (256 KB max, 1h TTL, RFC 9309)"]
-    RB -- "Disallow / Crawl-delay > 90s" --> R2["Respect Disallow / Skip Domain"]
-    RB -- "Allowed" --> RL["Enforce >= 12s Per-Domain Delay + Honest User-Agent (WebNetBot/2.0)"]
-    RL --> HT["Stream HTML/XML (1.5 MB Page Cap, Redirect Hop Re-Validation, XXE & Gzip-Bomb Safe)"]
-    HT -- "HTTP 429 / Repeated 403" --> BK["Exponential 429 Retry-After Backoff / 15m 403 Domain Pause"]
-    HT -- "200 OK Clean Extract" --> AT["Store Attribution: url, title, domain, source, published_at, fetched_at, license, content_hash"]
-    AT --> DB["SQLite FTS5 Archive (data/webnet_archive.db)"]
-    RM["POST /api/archive/remove"] --> BL["Delete Doc + Purge WebCorpus Queue + Persist blocked_sources Tombstone"]
+    Q["200 Seed URLs + 44 Origins<br/>Sitemaps + HN Live + User URLs"] --> S{"is_safe_public_url()<br/>DNS & CIDR Check"}
+    S -- "Private, Loopback, or Metadata IP" --> R1["Block Safely<br/>SSRF Rejected"]
+    S -- "Public IP + Safe Scheme" --> RB["Fetch & Cache robots.txt<br/>256 KB max, 1h TTL, RFC 9309"]
+    RB -- "Disallow or Crawl-delay over 90s" --> R2["Respect Disallow<br/>Skip Domain"]
+    RB -- "Allowed" --> RL["Enforce 12s+ Domain Delay<br/>WebNetBot/2.0 User-Agent"]
+    RL --> HT["Stream HTML/XML (1.5 MB Cap)<br/>Redirect Hop Re-Validation"]
+    HT -- "HTTP 429 or Repeated 403" --> BK["Exponential Backoff<br/>15m Domain Pause"]
+    HT -- "200 OK Clean Extract" --> AT["Store Full Attribution<br/>url, title, domain, date, license, hash"]
+    AT --> DB["SQLite FTS5 Archive<br/>data/webnet_archive.db"]
+    RM["POST /api/archive/remove"] --> BL["Purge Archive + WebCorpus<br/>Save blocked_sources Tombstone"]
     BL -.-> DB
 ```
 
@@ -180,21 +179,40 @@ flowchart TD
 
 ## Standalone + Always-On Cloud Email Reporter
 
-Progress notifications stay active across **all power states** — inside Antigravity, standalone on Windows after closing Antigravity, and in GitHub's cloud even after the laptop shuts down:
+Progress notifications stay active across **all power states** — inside Antigravity, standalone on Windows after closing Antigravity, and via dual cloud failover (`Google Apps Script` + `GitHub Actions`) even after the laptop shuts down:
 
 ```mermaid
 flowchart TD
-    L["Windows Laptop Awake (WebNetEmailReporter every 10 min)"] --> TK["email_reporter.py --tick"]
-    TK --> API["Query http://127.0.0.1:8000 Telemetry"]
-    API --> SYNC["Update Private GitHub Gist (webnet_telemetry.json)"]
-    TK -- ">= 28 min since last email" --> SMTP1["Send Live HTML Progress Report (Gmail SMTP :465)"]
-    SMTP1 --> SYNC
+    subgraph Laptop["Laptop Awake (Windows Task Scheduler)"]
+        L1["WebNetEmailReporter Every 5m + Logon<br/>email_reporter.py tick"]
+        L2["Query Local Telemetry<br/>http://127.0.0.1:8000"]
+        L3["Send HTML + 3 PNG Charts<br/>Gmail SMTP 465 (every 28m+)"]
+        L4["Shutdown Hook (stop_fulltime.bat)<br/>Mark Offline & Send Final Notice"]
+        L1 --> L2 --> L3
+    end
 
-    GA["GitHub Actions Cloud Cron (*/30 * * * * 24/7)"] --> CK["email_reporter.py --cloud-check"]
-    CK --> RG["Read Private GitHub Gist"]
-    RG -- "Email sent < 24 min ago" --> SK["Skip Duplicate Cleanly"]
-    RG -- "Laptop Closed / Offline (>= 24m no email, >= 15m stale heartbeat)" --> SMTP2["Send 'Offline Alert - Laptop Closed' + Last Recorded Step & Metrics"]
-    SMTP2 --> RG
+    subgraph Gist["Shared Cloud State"]
+        SG["Private GitHub Gist<br/>webnet_telemetry.json"]
+    end
+
+    subgraph Cloud["Laptop Shut Down (Dual Cloud Redundancy)"]
+        C1["Google Apps Script Trigger (Every 15m)<br/>docs/google_apps_script_monitor.js"]
+        C2["GitHub Actions Workflow<br/>cloud_progress_monitor.yml (:12, :42 + dispatch)"]
+        C3["Read Gist Heartbeat & Email Age"]
+        C4["Skip Duplicate<br/>Email sent within 24m"]
+        C5["Send Offline Alert + Metrics<br/>Gmail SMTP or Apps Script HTML"]
+        C1 --> C3
+        C2 --> C3
+        C3 -- "Within 24m" --> C4
+        C3 -- "Offline 15m+ & 24m+ since email" --> C5
+    end
+
+    L2 --> SG
+    L3 --> SG
+    L4 --> SG
+    C1 -. "Optional workflow_dispatch" .-> C2
+    C3 --> SG
+    C5 --> SG
 ```
 
 ---
@@ -230,10 +248,11 @@ flowchart TD
 | [`grok_trainer.py`](./grok_trainer.py) | xAI Grok API autonomous curriculum teacher and domain-aware trainer |
 | [`server_v2.py`](./server_v2.py) | Dual-stack (`127.0.0.1` + `::1:8000`) FastAPI server, `/ws` broadcast, and full REST API |
 | [`run_forever.py`](./run_forever.py) | 24/7 crash-recovery watchdog supervisor with rotating logs & PID tracking |
-| [`email_reporter.py`](./email_reporter.py) | Standalone Gmail SMTP reporter (`--once`, `--tick`, `--cloud-check`, `--dry-run`) synced via private GitHub Gist |
-| [`start_fulltime.bat`](./start_fulltime.bat) / [`stop_fulltime.bat`](./stop_fulltime.bat) | Windows background service launch and clean shutdown scripts |
-| [`setup_email_reporter.bat`](./setup_email_reporter.bat) / [`stop_email_reporter.bat`](./stop_email_reporter.bat) | Windows 10-min heartbeat + 30-min email Task Scheduler setup and teardown scripts |
-| [`.github/workflows/cloud_progress_monitor.yml`](./.github/workflows/cloud_progress_monitor.yml) | Always-on 30-minute GitHub Actions cloud fallback & offline alert workflow |
+| [`email_reporter.py`](./email_reporter.py) | Standalone Gmail SMTP reporter (`--once`, `--tick`, `--shutdown`, `--cloud-check`, `--dry-run`) synced via private GitHub Gist |
+| [`start_fulltime.bat`](./start_fulltime.bat) / [`stop_fulltime.bat`](./stop_fulltime.bat) | Windows background service launch and shutdown-aware teardown (`--shutdown` Gist offline sync + final notice) |
+| [`setup_email_reporter.bat`](./setup_email_reporter.bat) / [`stop_email_reporter.bat`](./stop_email_reporter.bat) | Windows 5-min + logon heartbeat & 30-min email Task Scheduler setup and teardown scripts |
+| [`.github/workflows/cloud_progress_monitor.yml`](./.github/workflows/cloud_progress_monitor.yml) | Always-on GitHub Actions cloud fallback (`:12, :42` cron + `workflow_dispatch`) offline alert workflow |
+| [`docs/google_apps_script_monitor.js`](./docs/google_apps_script_monitor.js) | Guaranteed 15-min Google Apps Script cloud monitor (can dispatch GitHub Actions + sends rich HTML fallback) |
 | [`.github/workflows/pr_review.yml`](./.github/workflows/pr_review.yml) | Automated PR lint (`flake8`, syntax, secret guard, linked issue check) |
 | [`tests/`](./tests) | Automated unit & security regression tests (`test_crawler_and_safety.py`, `test_email_reporter.py`) |
 | [`static/`](./static) | Full-window dark engineering UI, HiDPI Canvas network/attention/Logit Lens/PCA visualizers & Applied Workbench |
@@ -291,7 +310,7 @@ Run the automated test suite covering SSRF/redirect/XXE/gzip-bomb defenses, RFC 
 ```bash
 python -m pytest -v
 ```
-Latest verified run: **`19 passed`**.
+Latest verified run: **`22 passed`**.
 
 Run static checks:
 ```bash

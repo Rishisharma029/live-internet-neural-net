@@ -2,7 +2,7 @@ name: WebNet Cloud Progress Monitor
 
 on:
   schedule:
-    - cron: '7,17,27,37,47,57 * * * *'
+    - cron: '12,42 * * * *'
   workflow_dispatch:
     inputs:
       force_send:
@@ -10,10 +10,19 @@ on:
         required: false
         default: 'false'
 
+permissions:
+  contents: read
+
+concurrency:
+  group: webnet-cloud-progress-monitor
+  cancel-in-progress: false
+
 jobs:
   cloud-report:
     name: Check Heartbeat & Send Report
     runs-on: ubuntu-latest
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -31,7 +40,7 @@ jobs:
           REPORT_TO_EMAIL: ${{ secrets.REPORT_TO_EMAIL }}
         run: |
           if [ "${{ github.event.inputs.force_send }}" = "true" ]; then
-            python email_reporter.py --cloud-check --force
+            python email_reporter.py --cloud-check --force | tee -a "$GITHUB_STEP_SUMMARY"
           else
-            python email_reporter.py --cloud-check
+            python email_reporter.py --cloud-check | tee -a "$GITHUB_STEP_SUMMARY"
           fi
